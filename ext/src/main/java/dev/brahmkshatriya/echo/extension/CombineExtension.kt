@@ -62,6 +62,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     private lateinit var settings: Settings
+    private val diagnosticEvents = ArrayDeque<String>()
 
     override fun setSettings(settings: Settings) {
         this.settings = settings
@@ -102,6 +103,16 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 0
             )
         )
+
+        if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
+            val report = synchronized(diagnosticEvents) {
+                diagnosticEvents.joinToString("\n").ifBlank { "No events yet. Play a track and reopen settings." }
+            }
+            settingsList.add(3, SettingList(
+                "Diagnostic Report", "combine_diagnostic_report", report,
+                listOf("Latest events"), listOf("report"), 0
+            ))
+        }
 
         var lastKey = KEY_STREAM_EXT
         val suffixes = listOf("2nd", "3rd", "4th", "5th", "6th", "7th", "8th", "9th", "10th")
@@ -217,14 +228,22 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun trace(message: String) {
         if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
-            println("CombineDEV ${System.currentTimeMillis()} $message")
+            val event = "${System.currentTimeMillis()} $message"
+            synchronized(diagnosticEvents) {
+                diagnosticEvents.addLast(event)
+                while (diagnosticEvents.size > 40) diagnosticEvents.removeFirst()
+            }
+            println("CombineDEV $event")
         }
     }
 
     override suspend fun loadTrack(track: Track, isDownload: Boolean): Track {
         val metaExt = getMetadataExtension()
         val metaClient = metaExt.client<TrackClient>()
+        val metaStarted = System.nanoTime()
+        trace("metadata START track=${track.id}")
         val metaTrack = metaClient.loadTrack(track, isDownload)
+        trace("metadata END elapsedMs=${(System.nanoTime() - metaStarted) / 1000000}")
 
         val streamExts = getStreamExtensions()
         val isFirstAvailable = settings.getBoolean(KEY_FIRST_AVAILABLE) == true
@@ -345,16 +364,25 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         try {
             val media = streams.sortedByDescending { it.quality }.map { stream ->
                 val native = unwrapStream(stream)
+                val sourceStarted = System.nanoTime()
+                trace("native START provider=${provider.id} quality=${native.quality} title=${native.title}")
                 val loaded = client.loadStreamableMedia(native, isDownload)
-                if (loaded is Streamable.Media.Server && !loaded.merged && loaded.sources.size == 1) {
-                    val source = loaded.sources.single()
-                    if (source is Streamable.Source.Http) {
-                        val quality = if (source.quality == 0) native.quality else source.quality
-                        val title = source.title?.takeIf { it.isNotBlank() }
-                            ?: native.title?.takeIf { it.isNotBlank() }
-                            ?: if (quality == 0) "Audio" else "Quality $quality"
-                        loaded.copy(sources = listOf(source.copy(quality = quality, title = title)))
-                    } else loaded
+                trace("native END provider=${provider.id} elapsedMs=${(System.nanoTime() - sourceStarted) / 1000000}")
+                if (loaded is Streamable.Media.Server && !loaded.merged) {
+                    loaded.copy(sources = loaded.sources.mapIndexed { index, source ->
+                        if (source is Streamable.Source.Http) {
+                            val single = loaded.sources.size == 1
+                            val quality = if (source.quality == 0 && single) native.quality else source.quality
+                            val title = source.title?.takeIf { it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
+                                ?: native.title?.takeIf { single && it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
+                                ?: if (quality == 0) "Audio source ${index + 1}" else "Quality $quality"
+                            trace("source provider=${provider.id} quality=$quality title=$title")
+                            source.copy(quality = quality, title = title)
+                        } else {
+                            trace("source provider=${provider.id} type=${source.javaClass.simpleName}")
+                            source
+                        }
+                    })
                 } else loaded
             }
             if (media.size == 1) return media.single()
