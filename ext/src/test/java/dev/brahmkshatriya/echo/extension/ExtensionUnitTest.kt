@@ -135,6 +135,34 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun priorityModeSearchesTenProvidersInOrderAndRestartsForEachTrack() = runTest {
+        for (priorityMode in listOf(true, false)) {
+            val order = mutableListOf<String>()
+            val config = settings(priorityMode)
+            val providers = (0..9).map { index ->
+                val id = if (index == 0) "audio" else "backup$index"
+                if (index > 0) config.putString("stream_extension_$index", id)
+                id to Provider(listOf(track(id = id))).apply {
+                    beforeSearch = { order.add(id); delay(10); order.add("done:$id") }
+                }
+            }
+            val combine = combine(config, "metadata" to Provider(), *providers.toTypedArray())
+            val expected = if (priorityMode) listOf("audio") else providers.map { it.first }
+            repeat(2) {
+                order.clear()
+                assertEquals(expected, combine.loadTrack(track(), false).servers.map { it.id })
+                assertEquals(expected.flatMap { listOf(it, "done:$it") }, order)
+            }
+            if (priorityMode) {
+                providers.take(9).forEach { (_, provider) -> provider.results = emptyList() }
+                order.clear()
+                assertEquals("backup9", combine.loadTrack(track(), false).servers.single().id)
+                assertEquals(providers.map { it.first }, order.filterNot { it.startsWith("done:") }.distinct())
+            }
+        }
+    }
+
+    @Test
     fun searchPagingAndTrackErrorsDoNotPreventOtherProvidersFromWorking() = runTest {
         for (phase in listOf("search", "page", "track")) {
             for (firstAvailable in listOf(false, true)) {

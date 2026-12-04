@@ -56,7 +56,7 @@ body:
   - type: dropdown
     id: first_available
     attributes:
-      label: First Available mode
+      label: Priority Mode
       options:
         - "On"
         - "Off"

@@ -31,9 +31,6 @@ import dev.brahmkshatriya.echo.common.settings.SettingList
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.encodeToString
@@ -88,9 +85,9 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 0
             ),
             SettingSwitch(
-                "First Available Mode",
+                "Priority Mode",
                 KEY_FIRST_AVAILABLE,
-                "Return only streams from the highest priority extension that finds the track",
+                "Search providers in priority order and stop at the first valid match. Disable to search all configured providers.",
                 false
             ),
             SettingSwitch("Diagnostic Mode (DEV)", KEY_DIAGNOSTICS, "Show search details in Echo error reports when no audio is found", false),
@@ -229,10 +226,9 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val allStreamables = if (isFirstAvailable) {
             selectFirstFound(metaTrack, streamExts, isDownload, diagnostics)
         } else {
-            coroutineScope {
-                streamExts.map { ext ->
-                    async { findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)?.streamables.orEmpty().sortedByDescending { it.quality } }
-                }.awaitAll().flatten()
+            streamExts.flatMap { ext ->
+                findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)
+                    ?.streamables.orEmpty().sortedByDescending { it.quality }
             }
         }.let { streams ->
             // Echo sorts by quality: compact ranks preserve provider priority without overflow.
