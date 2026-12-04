@@ -267,20 +267,32 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val index = extensions.indexOfFirst { it.id == streamable.extras[STREAM_EXT_ID] }
         require(index >= 0) { "Stream has no configured audio provider. Reload the track and check Combine settings." }
         val nativeStream = unwrapStream(streamable)
-        // A manually selected server must never silently resolve through another provider.
-        // Otherwise Echo may display Qobuz FLAC while playing another provider's AAC.
-        return try {
-            extensions[index].client<TrackClient>().loadStreamableMedia(nativeStream, isDownload)
+        val primaryFailure = try {
+            return extensions[index].client<TrackClient>().loadStreamableMedia(nativeStream, isDownload)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            throw IllegalStateException(
-                "Combine: selected provider '${extensions[index].name}' failed to resolve " +
-                    "'${nativeStream.title ?: nativeStream.id}'. No automatic provider fallback was used. " +
-                    "Choose another server explicitly. Cause: ${error.javaClass.simpleName}",
-                error
-            )
+            error
         }
+        val matchTrack = streamable.extras[MATCH_TRACK]?.let { encoded ->
+            tryProvider { Json.decodeFromString<Track>(encoded) }
+        }
+        if (matchTrack != null) {
+            for (extension in extensions.filterIndexed { i, _ -> i != index }) {
+                val matched = findTrackInStreamExtension(matchTrack, extension, isDownload) ?: continue
+                for (candidate in matched.servers.sortedByDescending { it.quality }) {
+                    val media = tryProvider {
+                        extension.client<TrackClient>().loadStreamableMedia(unwrapStream(candidate), isDownload)
+                    }
+                    if (media != null) return media
+                }
+            }
+        }
+        throw IllegalStateException(
+            "Combine: selected provider '${extensions[index].name}' failed and no matching alternative resolved. " +
+                "Cause: ${primaryFailure.javaClass.simpleName}",
+            primaryFailure
+        )
     }
 
     private fun unwrapStream(stream: Streamable): Streamable = stream.extras[ORIGINAL_STREAM]?.let {

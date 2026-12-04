@@ -126,7 +126,7 @@ Strict matching can reject valid recordings whose titles differ in ways that nor
 ## Fallback and limitations
 
 If a provider throws during `loadStreamableMedia`, Combine tries the remaining configured audio providers in priority order.
-Fallback uses the same track-matching rules and never includes the metadata provider.
+Fallback uses the same track-matching rules and never includes the metadata provider. The returned audio may come from a different provider than the server label displayed by Echo.
 
 Provider search, feed-page, and track-loading errors do not prevent other configured providers from working.
 Cancellation remains cancellation. It does not start fallback work.

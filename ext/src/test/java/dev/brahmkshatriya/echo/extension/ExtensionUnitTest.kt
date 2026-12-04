@@ -189,7 +189,7 @@ class ExtensionUnitTest {
     }
 
     @Test
-    fun selectedProviderFailureNeverAttemptsBackupOrMetadata() = runTest {
+    fun allProviderFailuresPreservePrimaryCauseAndExcludeMetadata() = runTest {
         val primaryFailure = IllegalStateException("HTTP 403")
         val metadata = Provider()
         val audio = Provider(listOf(track())).apply { mediaFailure = primaryFailure }
@@ -202,10 +202,10 @@ class ExtensionUnitTest {
             fail("Expected selected provider failure")
         } catch (error: IllegalStateException) {
             assertSame(primaryFailure, error.cause)
-            assertTrue(error.message.orEmpty().contains("No automatic provider fallback"))
+            assertTrue(error.message.orEmpty().contains("no matching alternative resolved"))
         }
         assertEquals(1, audio.streamLoads)
-        assertEquals(0, backup.streamLoads)
+        assertEquals(1, backup.streamLoads)
         assertEquals(0, metadata.streamLoads)
     }
 
@@ -224,7 +224,7 @@ class ExtensionUnitTest {
     }
 
     @Test
-    fun selectedProviderNeverFallsBackAndPreservesNativePayload() = runTest {
+    fun selectedProviderFallsBackAndPreservesNativePayload() = runTest {
         for (firstAvailable in listOf(false, true)) {
             val config = settings(firstAvailable).apply { putString("stream_extension_1", "backup") }
             val metadata = Provider()
@@ -232,15 +232,12 @@ class ExtensionUnitTest {
             val backup = Provider(listOf(track(id = "backup-track")))
             val combine = combine(config, "metadata" to metadata, "audio" to audio, "backup" to backup)
             val stream = combine.loadTrack(track(), true).servers.first()
-            try {
-                combine.loadStreamableMedia(stream, true)
-                fail("Expected selected provider failure")
-            } catch (error: IllegalStateException) {
-                assertSame(audio.mediaFailure, error.cause)
-            }
+            combine.loadStreamableMedia(stream, true)
             assertEquals(Streamable.server("Evil Deeds", 100, extras = mapOf("token" to "original")), audio.loadedStreamable)
             assertEquals(true, audio.download)
-            assertEquals(0, backup.streamLoads)
+            assertEquals(1, backup.streamLoads)
+            assertEquals("backup-track", backup.loadedStreamable?.id)
+            assertEquals(true, backup.download)
             assertEquals(0, metadata.streamLoads)
         }
     }
@@ -358,7 +355,7 @@ class ExtensionUnitTest {
                     fail("Fallback substituted studio recording: $title")
                 } catch (error: IllegalStateException) {
                     assertSame(failure, error.cause)
-                    assertTrue(error.message.orEmpty().contains("No automatic provider fallback"))
+                    assertTrue(error.message.orEmpty().contains("no matching alternative resolved"))
                 }
                 assertEquals(0, backup.streamLoads)
             }
