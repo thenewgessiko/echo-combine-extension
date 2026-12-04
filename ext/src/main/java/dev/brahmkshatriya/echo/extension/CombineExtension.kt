@@ -370,17 +370,15 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 trace("native END provider=${provider.id} elapsedMs=${(System.nanoTime() - sourceStarted) / 1000000}")
                 if (loaded is Streamable.Media.Server && !loaded.merged) {
                     loaded.copy(sources = loaded.sources.mapIndexed { index, source ->
-                        if (source is Streamable.Source.Http) {
-                            val single = loaded.sources.size == 1
-                            val quality = if (source.quality == 0 && single) native.quality else source.quality
-                            val title = source.title?.takeIf { it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
-                                ?: native.title?.takeIf { single && it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
-                                ?: if (quality == 0) "Audio source ${index + 1}" else "Quality $quality"
-                            trace("source provider=${provider.id} quality=$quality title=$title")
-                            source.copy(quality = quality, title = title)
-                        } else {
-                            trace("source provider=${provider.id} type=${source.javaClass.simpleName}")
-                            source
+                        val single = loaded.sources.size == 1
+                        val quality = if (source.quality == 0 && single) native.quality else source.quality
+                        val title = source.title?.takeIf { it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
+                            ?: native.title?.takeIf { single && it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
+                            ?: if (quality == 0) "Audio source ${index + 1}" else "Quality $quality"
+                        trace("source provider=${provider.id} type=${source.javaClass.simpleName} quality=$quality title=$title")
+                        when (source) {
+                            is Streamable.Source.Http -> source.copy(quality = quality, title = title)
+                            is Streamable.Source.Raw -> source.copy(quality = quality, title = title)
                         }
                     })
                 } else loaded
