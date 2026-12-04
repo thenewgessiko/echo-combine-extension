@@ -179,6 +179,7 @@ class ExtensionUnitTest {
         val media = combine.loadStreamableMedia(loaded.servers.first(), false) as Streamable.Media.Server
         assertEquals(listOf("https://test/high", "https://test/low"), media.sources.map { (it as Streamable.Source.Http).request.url })
         assertFalse(media.merged)
+        assertEquals(listOf(320, 128), media.sources.map { (it as Streamable.Source.Http).quality })
         assertEquals(0, backup.searches)
         audio.mediaFailure = IllegalStateException("failed")
         try {
