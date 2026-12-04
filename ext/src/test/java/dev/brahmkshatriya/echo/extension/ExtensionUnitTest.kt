@@ -167,6 +167,28 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun priorityGroupsNativeServersIntoOneProviderAndPreservesSources() = runTest {
+        val audio = Provider(listOf(track())).apply {
+            streams = listOf(Streamable.server("high", 320), Streamable.server("low", 128))
+        }
+        val backup = Provider(listOf(track()))
+        val config = settings(true).apply { putString("stream_extension_1", "backup") }
+        val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+        val loaded = combine.loadTrack(track(), false)
+        assertEquals(listOf("audio", "backup"), loaded.servers.map { it.title })
+        val media = combine.loadStreamableMedia(loaded.servers.first(), false) as Streamable.Media.Server
+        assertEquals(listOf("https://test/high", "https://test/low"), media.sources.map { (it as Streamable.Source.Http).request.url })
+        assertFalse(media.merged)
+        assertEquals(0, backup.searches)
+        audio.mediaFailure = IllegalStateException("failed")
+        try {
+            combine.loadStreamableMedia(loaded.servers.first(), false)
+            fail("Expected provider failure")
+        } catch (error: IllegalStateException) { assertSame(audio.mediaFailure, error) }
+        assertEquals(0, backup.searches)
+    }
+
+    @Test
     fun priorityModeSearchesTenProvidersInOrderAndRestartsForEachTrack() = runTest {
         for (priorityMode in listOf(true, false)) {
             val order = mutableListOf<String>()
@@ -256,7 +278,7 @@ class ExtensionUnitTest {
         val metadata = Provider()
         val audio = Provider(listOf(track())).apply { mediaFailure = primaryFailure }
         val backup = Provider(listOf(track())).apply { mediaFailure = IllegalStateException("HTTP 429") }
-        val config = settings(true).apply { putString("stream_extension_1", "backup") }
+        val config = settings(false).apply { putString("stream_extension_1", "backup") }
         val combine = combine(config, "metadata" to metadata, "audio" to audio, "backup" to backup)
         val stream = combine.loadTrack(track(), false).servers.first()
         try {
@@ -287,7 +309,7 @@ class ExtensionUnitTest {
 
     @Test
     fun selectedProviderFallsBackAndPreservesNativePayload() = runTest {
-        for (firstAvailable in listOf(false, true)) {
+        for (firstAvailable in listOf(false)) {
             val config = settings(firstAvailable).apply { putString("stream_extension_1", "backup") }
             val metadata = Provider()
             val audio = Provider(listOf(track())).apply { mediaFailure = IllegalStateException("HTTP 429") }
@@ -416,8 +438,10 @@ class ExtensionUnitTest {
                     combine.loadStreamableMedia(loaded.servers.first(), false)
                     fail("Fallback substituted studio recording: $title")
                 } catch (error: IllegalStateException) {
-                    assertSame(failure, error.cause)
-                    assertTrue(error.message.orEmpty().contains("no matching alternative resolved"))
+                    if (firstAvailable) assertSame(failure, error) else {
+                        assertSame(failure, error.cause)
+                        assertTrue(error.message.orEmpty().contains("no matching alternative resolved"))
+                    }
                 }
                 assertEquals(0, backup.streamLoads)
             }
