@@ -135,6 +135,38 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun priorityModeLoadsAlternativesOnlyWhenSelected() = runTest {
+        val audio = Provider(listOf(track(id = "preferred")))
+        val backup = Provider(listOf(track(id = "backup-track")))
+        val third = Provider(listOf(track(id = "third-track")))
+        val config = settings(true).apply {
+            putString("stream_extension_1", "backup")
+            putString("stream_extension_2", "third")
+        }
+        val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup, "third" to third)
+        val loaded = combine.loadTrack(track(), false)
+        assertEquals(listOf("audio", "backup", "third"), loaded.servers.map { it.extras["stream_ext_id"] })
+        assertEquals(0, backup.searches)
+        assertEquals(0, third.searches)
+        val selected = Json.decodeFromString<Streamable>(Json.encodeToString(loaded.servers[1]))
+        combine.loadStreamableMedia(selected, false)
+        assertEquals(1, backup.searches)
+        assertEquals("backup-track", backup.loadedStreamable?.id)
+        assertEquals(0, third.searches)
+        backup.mediaFailure = IllegalStateException("selected provider failed")
+        try {
+            combine.loadStreamableMedia(selected, false)
+            fail("Expected manual provider failure")
+        } catch (error: IllegalStateException) {
+            assertSame(backup.mediaFailure, error)
+        }
+        assertEquals(0, third.searches)
+        assertEquals(0, audio.streamLoads)
+        combine.loadTrack(track(), false)
+        assertEquals(2, audio.searches)
+    }
+
+    @Test
     fun priorityModeSearchesTenProvidersInOrderAndRestartsForEachTrack() = runTest {
         for (priorityMode in listOf(true, false)) {
             val order = mutableListOf<String>()
@@ -150,13 +182,15 @@ class ExtensionUnitTest {
             val expected = if (priorityMode) listOf("audio") else providers.map { it.first }
             repeat(2) {
                 order.clear()
-                assertEquals(expected, combine.loadTrack(track(), false).servers.map { it.id })
+                val loaded = combine.loadTrack(track(), false)
+                assertEquals(10, loaded.servers.size)
+                assertEquals(expected, loaded.servers.filterNot { it.id.startsWith("combine-deferred:") }.map { it.id })
                 assertEquals(expected.flatMap { listOf(it, "done:$it") }, order)
             }
             if (priorityMode) {
                 providers.take(9).forEach { (_, provider) -> provider.results = emptyList() }
                 order.clear()
-                assertEquals("backup9", combine.loadTrack(track(), false).servers.single().id)
+                assertEquals("backup9", combine.loadTrack(track(), false).servers.first().id)
                 assertEquals(providers.map { it.first }, order.filterNot { it.startsWith("done:") }.distinct())
             }
         }
@@ -176,7 +210,7 @@ class ExtensionUnitTest {
                 }
                 val config = settings(firstAvailable).apply { putString("stream_extension_1", "backup") }
                 val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to Provider(listOf(track(id = "backup"))))
-                assertEquals("backup", combine.loadTrack(track(), false).servers.single().id)
+                assertEquals("backup", combine.loadTrack(track(), false).servers.first().id)
             }
         }
     }
@@ -198,7 +232,7 @@ class ExtensionUnitTest {
             val config = settings(true).apply { putString("stream_extension_1", "backup") }
             val backup = Provider(listOf(track()))
             val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
-            val stream = combine.loadTrack(track(), false).servers.single()
+            val stream = combine.loadTrack(track(), false).servers.first()
             val cancellation = CancellationException("cancelled")
             when (phase) {
                 "search" -> audio.searchFailure = cancellation
@@ -224,7 +258,7 @@ class ExtensionUnitTest {
         val backup = Provider(listOf(track())).apply { mediaFailure = IllegalStateException("HTTP 429") }
         val config = settings(true).apply { putString("stream_extension_1", "backup") }
         val combine = combine(config, "metadata" to metadata, "audio" to audio, "backup" to backup)
-        val stream = combine.loadTrack(track(), false).servers.single()
+        val stream = combine.loadTrack(track(), false).servers.first()
         try {
             combine.loadStreamableMedia(stream, false)
             fail("Expected selected provider failure")
@@ -242,7 +276,7 @@ class ExtensionUnitTest {
         val config = settings()
         val audio = Provider(listOf(track()))
         val combine = combine(config, "metadata" to Provider(), "audio" to audio)
-        val stream = combine.loadTrack(track(), false).servers.single()
+        val stream = combine.loadTrack(track(), false).servers.first()
         config.putString("metadata_extension", "audio")
         try {
             combine.loadStreamableMedia(stream, false)
@@ -311,7 +345,7 @@ class ExtensionUnitTest {
             putString("stream_extension_3", "backup")
         }
         val combine = combine(config, "metadata" to Provider(), "audio" to Provider(), "backup" to Provider(listOf(track(id = "backup"))))
-        assertEquals("backup", combine.loadTrack(track(), false).servers.single().id)
+        assertEquals("backup", combine.loadTrack(track(), false).servers.first().id)
     }
 
     @Test
@@ -377,9 +411,9 @@ class ExtensionUnitTest {
                 val config = settings(firstAvailable).apply { putString("stream_extension_1", "backup") }
                 val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
                 val loaded = combine.loadTrack(wanted, false)
-                assertEquals(listOf(wanted.id), loaded.servers.map { it.id })
+                assertEquals(listOf(wanted.id), loaded.servers.filterNot { it.id.startsWith("combine-deferred:") }.map { it.id })
                 try {
-                    combine.loadStreamableMedia(loaded.servers.single(), false)
+                    combine.loadStreamableMedia(loaded.servers.first(), false)
                     fail("Fallback substituted studio recording: $title")
                 } catch (error: IllegalStateException) {
                     assertSame(failure, error.cause)

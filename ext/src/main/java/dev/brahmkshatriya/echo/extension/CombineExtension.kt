@@ -52,6 +52,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         const val KEY_DIAGNOSTICS = "combine_diagnostics"
         private const val STREAM_EXT_ID = "stream_ext_id"
         private const val ORIGINAL_STREAM = "combine_original_stream"
+        private const val DEFERRED_PROVIDER = "combine_deferred_provider"
         private const val MATCH_TRACK = "combine_match_track"
 
         private val AUDIO_EXTENSION = Regex("\\.(?:m4a|mp3|flac|ogg|opus|wav|aac)$", RegexOption.IGNORE_CASE)
@@ -253,7 +254,16 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     ): List<Streamable> {
         for (ext in exts) {
             val streams = findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)?.streamables
-            if (!streams.isNullOrEmpty()) return streams.sortedByDescending { it.quality }
+            if (!streams.isNullOrEmpty()) {
+                val matchData = Json.encodeToString(metaTrack.copy(streamables = emptyList()))
+                val alternatives = exts.filter { it.id != ext.id }.map { alternative ->
+                    Streamable.server(
+                        "combine-deferred:${alternative.id}:${metaTrack.id}", 0, alternative.name,
+                        mapOf(STREAM_EXT_ID to alternative.id, DEFERRED_PROVIDER to "true", MATCH_TRACK to matchData)
+                    )
+                }
+                return streams.sortedByDescending { it.quality } + alternatives
+            }
         }
         return emptyList()
     }
@@ -262,6 +272,14 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val extensions = getStreamExtensions()
         val index = extensions.indexOfFirst { it.id == streamable.extras[STREAM_EXT_ID] }
         require(index >= 0) { "Stream has no configured audio provider. Reload the track and check Combine settings." }
+        if (streamable.extras[DEFERRED_PROVIDER] == "true") {
+            val metadata = Json.decodeFromString<Track>(requireNotNull(streamable.extras[MATCH_TRACK]))
+            val provider = extensions[index]
+            val found = findTrackInStreamExtension(metadata, provider, isDownload)
+                ?.servers?.maxByOrNull { it.quality }
+                ?: throw IllegalStateException("Combine: '${provider.name}' could not find '${metadata.title}'. Choose another server explicitly.")
+            return provider.client<TrackClient>().loadStreamableMedia(unwrapStream(found), isDownload)
+        }
         val nativeStream = unwrapStream(streamable)
         val primaryFailure = try {
             return extensions[index].client<TrackClient>().loadStreamableMedia(nativeStream, isDownload)
