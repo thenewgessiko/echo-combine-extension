@@ -22,13 +22,13 @@ Combine supports up to **10 stream providers + 1 metadata provider**, for a tota
 - Support for up to **10 stream providers + 1 metadata provider**.
 - One preferred audio provider and up to nine alternative audio providers.
 - Dynamic provider configuration with progressive slot visibility up to the 10th stream provider.
-- **First Available Mode**: search in priority order and stop at the first playable match.
-- **Multi-provider mode**: search configured providers concurrently and collect matching streams.
+- **Priority Mode**: search in priority order and stop at the first playable match.
+- **Multi-provider mode**: search configured providers sequentially and collect matching streams.
 - **Universal audio discovery**: up to six search queries, available search tabs, and paginated results.
 - **Album fallback**: inspect matching album candidates when direct track searches fail.
 - Strict title, artist, and recording-version matching to reduce wrong-track playback.
-- Stream labels with the provider name and **☆** separator when the original stream has a title.
-- Optional **Diagnostic Mode (DEV)** for troubleshooting unsuccessful searches.
+- Separate Server and Sources menus in Priority Mode, with dynamic audio quality labels.
+- Optional **Diagnostic Mode (DEV)** with timing information and copyable reports.
 
 ## How it works
 
@@ -82,7 +82,7 @@ Open **Echo → Settings → Extensions → Combine Extension**.
 | **Metadata Extension** | Provider for browsing, track information, and supported library actions. |
 | **Preferred Stream Extension** | Highest-priority audio provider; `None` disables the audio chain. |
 | **2nd–10th Alternative Stream Extension** | Up to nine alternative audio providers, shown progressively. |
-| **First Available Mode** | Return streams from the first provider with a playable match. |
+| **Priority Mode** | Stop at the first playable match and keep alternative providers visible. |
 | **Diagnostic Mode (DEV)** | Include search details in an Echo error report when no audio is found. |
 
 ### Provider limits
@@ -108,13 +108,13 @@ Additional stream provider slots appear progressively as previous slots are conf
 
 | Mode | Behavior |
 | --- | --- |
-| **First Available ON** | Search sequentially by priority; return the first provider's playable streams. |
-| **First Available OFF** | Search configured providers concurrently; return matching streams ordered by provider priority and quality. |
+| **Priority ON** | Search sequentially by priority; stop at the first playable match; keep alternative providers available for manual selection. |
+| **Priority OFF** | Search configured providers sequentially; return matching streams ordered by provider priority and quality. |
 
-**First Available means highest priority, not fastest network response.**
+**Priority means highest priority, not fastest network response.**
 
 > [!NOTE]
-> Configuring multiple stream providers with First Available Mode disabled may increase the number of simultaneous network requests.
+> Configuring multiple stream providers with Priority Mode disabled may increase track discovery time.
 
 ## Universal track discovery
 
@@ -147,35 +147,35 @@ Matching is based on provider metadata and cannot guarantee the recording behind
 
 During audio discovery, Combine can search alternative providers when a higher-priority provider does not return playable streams. Search and track-loading failures are handled without blocking other configured providers.
 
-Once a stream has been selected, Combine resolves it exclusively through its original audio provider.
+In Priority Mode, Combine resolves the selected provider directly. With Priority Mode disabled, stream resolution failures may trigger fallback to another configured provider.
 
 **Discovery fallback can handle:** unsuccessful searches, missing tracks, and provider-side failures during audio discovery.
 
 **Discovery fallback cannot handle:** failures during resolution of the selected stream, HTTP errors raised later by Echo's player, expired cached URLs, queue prefetch, unsupported provider features, or incorrect source metadata.
 
 > [!IMPORTANT]
-> **Automatic fallback during stream resolution is disabled.**
+> **Priority Mode resolves the selected provider without switching providers automatically.**
 >
-> If the selected audio provider fails during `loadStreamableMedia`, Combine reports the error instead of silently switching to another provider. Users can manually select another available audio source.
+> In Priority Mode, if the selected provider fails during `loadStreamableMedia`, Combine reports the error. Users can manually select another available audio source.
 
 > [!NOTE]
 > The extension does not receive callbacks for HTTP failures occurring after Echo's player has received a media URL.
 
-## Stream identification ☆
+## Server and source selection
 
-Stream labels include the provider name. When the original stream has a title, Combine adds the **☆** separator:
+With Priority Mode enabled, Combine displays providers in the Server menu and their available audio qualities in the Sources submenu.
 
-```text
-Deezer ☆ FLAC
-YouTube Music ☆ Audio
-SoundCloud ☆ Audio
-```
+Alternative providers are searched when selected manually. Source titles and quality values are inherited dynamically from the original provider.
 
-These are illustrative labels; actual stream titles depend on the provider. Original stream data is preserved for resolution.
+With Priority Mode disabled, matching streams retain the original provider and quality labels.
+
+Actual audio formats depend on the provider. A provider may return audio that differs from its advertised quality.
 
 ## Diagnostic Mode (DEV)
 
 Enable **Diagnostic Mode (DEV)** in Combine settings to record selected providers, search queries, tabs, pages, matching candidates, album attempts, and stream results. When no playable streams are found, these details can appear in Echo's error report.
+
+Open Diagnostic Report to select and copy recent diagnostic logs. Reopen settings to refresh the report.
 
 Disable the mode during normal use. Remove credentials, account identifiers, cookies, and URL tokens before sharing logs.
 
@@ -187,7 +187,7 @@ Disable the mode during normal use. Remove credentials, account identifiers, coo
 | Additional provider slots are missing | Configure the previous stream provider slot to reveal the next available slot. |
 | Wrong recording | Check the full title, artist, and version labels. |
 | Deezer search misses a track | Enable Diagnostic Mode and inspect search and album discovery attempts. |
-| Slow skipping | Try First Available Mode; network latency still applies. |
+| Slow skipping | Try Priority Mode; network latency still applies. |
 | Playback fails with 403/429 | Check the selected provider and manually select another available audio source if necessary. |
 | `GitHub release tag missing` | Confirm a stable release has been published on GitHub with a valid tag. |
 | DEV build does not update | Download and import a newer DEV artifact manually. |
@@ -238,7 +238,7 @@ Local debug builds use Android's debug signing configuration. Signing keys can d
 | [`test.yml`](.github/workflows/test.yml) — **tests** | Manual run | Additional checks and extension JAR build. |
 | [`autoassign.yml`](.github/workflows/autoassign.yml) | New/reopened issues and pull requests | Assign unassigned items according to repository configuration. |
 
-**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.2`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
+**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.3`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
 
 ## Credits
 

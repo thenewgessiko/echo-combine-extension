@@ -29,11 +29,9 @@ import dev.brahmkshatriya.echo.common.providers.MusicExtensionsProvider
 import dev.brahmkshatriya.echo.common.settings.Setting
 import dev.brahmkshatriya.echo.common.settings.SettingList
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
+import dev.brahmkshatriya.echo.common.settings.SettingTextInput
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.encodeToString
@@ -55,6 +53,8 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         const val KEY_DIAGNOSTICS = "combine_diagnostics"
         private const val STREAM_EXT_ID = "stream_ext_id"
         private const val ORIGINAL_STREAM = "combine_original_stream"
+        private const val PROVIDER_STREAMS = "combine_provider_streams"
+        private const val DEFERRED_PROVIDER = "combine_deferred_provider"
         private const val MATCH_TRACK = "combine_match_track"
 
         private val AUDIO_EXTENSION = Regex("\\.(?:m4a|mp3|flac|ogg|opus|wav|aac)$", RegexOption.IGNORE_CASE)
@@ -63,6 +63,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     private lateinit var settings: Settings
+    private val diagnosticEvents = ArrayDeque<String>()
 
     override fun setSettings(settings: Settings) {
         this.settings = settings
@@ -88,12 +89,12 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 0
             ),
             SettingSwitch(
-                "First Available Mode",
+                "Priority Mode",
                 KEY_FIRST_AVAILABLE,
-                "Return only streams from the highest priority extension that finds the track",
+                "Search providers in priority order and stop at the first valid match. Disable to search all configured providers.",
                 false
             ),
-            SettingSwitch("Diagnostic Mode (DEV)", KEY_DIAGNOSTICS, "Show search details in Echo error reports when no audio is found", false),
+            SettingSwitch("Diagnostic Mode (DEV)", KEY_DIAGNOSTICS, "Log provider searches, timing and source loads; include search details in errors", false),
             SettingList(
                 "Preferred Stream Extension",
                 KEY_STREAM_EXT,
@@ -103,6 +104,19 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 0
             )
         )
+
+        if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
+            val report = synchronized(diagnosticEvents) {
+                diagnosticEvents.joinToString("\n").ifBlank { "No events yet. Play a track and reopen settings." }
+            }
+            settings.putString("combine_diagnostic_report", report)
+            settingsList.add(3, SettingTextInput(
+                "Diagnostic Report",
+                "combine_diagnostic_report",
+                "Open, select all and copy diagnostic logs.",
+                report
+            ))
+        }
 
         var lastKey = KEY_STREAM_EXT
         val suffixes = listOf("2nd", "3rd", "4th", "5th", "6th", "7th", "8th", "9th", "10th")
@@ -216,23 +230,37 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     override suspend fun loadSearchFeed(query: String): Feed<Shelf> = getMetadataExtension().client<SearchFeedClient>().loadSearchFeed(query)
 
+    private fun trace(message: String) {
+        if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
+            val event = "${System.currentTimeMillis()} $message"
+            synchronized(diagnosticEvents) {
+                diagnosticEvents.addLast(event)
+                while (diagnosticEvents.size > 40) diagnosticEvents.removeFirst()
+            }
+            println("CombineDEV $event")
+        }
+    }
+
     override suspend fun loadTrack(track: Track, isDownload: Boolean): Track {
         val metaExt = getMetadataExtension()
         val metaClient = metaExt.client<TrackClient>()
+        val metaStarted = System.nanoTime()
+        trace("metadata START track=${track.id}")
         val metaTrack = metaClient.loadTrack(track, isDownload)
+        trace("metadata END elapsedMs=${(System.nanoTime() - metaStarted) / 1000000}")
 
         val streamExts = getStreamExtensions()
         val isFirstAvailable = settings.getBoolean(KEY_FIRST_AVAILABLE) == true
 
+        trace("track=${metaTrack.id} priority=$isFirstAvailable configured=${streamExts.joinToString { it.id }}")
         val diagnostics = if (settings.getBoolean(KEY_DIAGNOSTICS) == true) mutableListOf<String>() else null
         diagnostics?.add("Selected: " + streamExts.joinToString(" -> ") { it.name })
         val allStreamables = if (isFirstAvailable) {
             selectFirstFound(metaTrack, streamExts, isDownload, diagnostics)
         } else {
-            coroutineScope {
-                streamExts.map { ext ->
-                    async { findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)?.streamables.orEmpty().sortedByDescending { it.quality } }
-                }.awaitAll().flatten()
+            streamExts.flatMap { ext ->
+                findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)
+                    ?.streamables.orEmpty().sortedByDescending { it.quality }
             }
         }.let { streams ->
             // Echo sorts by quality: compact ranks preserve provider priority without overflow.
@@ -256,8 +284,22 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         diagnostics: MutableList<String>? = null
     ): List<Streamable> {
         for (ext in exts) {
+            val started = System.nanoTime()
+            trace("search START track=${metaTrack.id} provider=${ext.id}")
             val streams = findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)?.streamables
-            if (!streams.isNullOrEmpty()) return streams.sortedByDescending { it.quality }
+            trace("search END provider=${ext.id} found=${!streams.isNullOrEmpty()} elapsedMs=${(System.nanoTime() - started) / 1000000}")
+            if (!streams.isNullOrEmpty()) {
+                val matchData = Json.encodeToString(metaTrack.copy(streamables = emptyList()))
+                val alternatives = exts.filter { it.id != ext.id }.map { alternative ->
+                    Streamable.server(
+                        "combine-deferred:${alternative.id}:${metaTrack.id}", 0, alternative.name,
+                        mapOf(STREAM_EXT_ID to alternative.id, DEFERRED_PROVIDER to "true", MATCH_TRACK to matchData)
+                    )
+                }
+                val servers = metaTrack.copy(streamables = streams).servers
+                trace("priority STOP provider=${ext.id} menu=${listOf(ext.id) + exts.filter { it.id != ext.id }.map { it.id }}")
+                return listOf(providerServer(ext, servers)) + alternatives
+            }
         }
         return emptyList()
     }
@@ -266,20 +308,92 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val extensions = getStreamExtensions()
         val index = extensions.indexOfFirst { it.id == streamable.extras[STREAM_EXT_ID] }
         require(index >= 0) { "Stream has no configured audio provider. Reload the track and check Combine settings." }
+        val provider = extensions[index]
+        trace("media REQUEST provider=${provider.id} deferred=${streamable.extras[DEFERRED_PROVIDER]} server=${streamable.id}")
+        if (streamable.extras[DEFERRED_PROVIDER] == "true") {
+            val metadata = Json.decodeFromString<Track>(requireNotNull(streamable.extras[MATCH_TRACK]))
+            val started = System.nanoTime()
+            trace("deferred search START track=${metadata.id} provider=${provider.id}")
+            val found = findTrackInStreamExtension(metadata, provider, isDownload)?.servers.orEmpty()
+            trace("deferred search END provider=${provider.id} count=${found.size} elapsedMs=${(System.nanoTime() - started) / 1000000}")
+            require(found.isNotEmpty()) { "Combine: '${provider.name}' could not find '${metadata.title}'." }
+            return loadProviderSources(provider, found, isDownload)
+        }
+        streamable.extras[PROVIDER_STREAMS]?.let { encoded ->
+            return loadProviderSources(provider, Json.decodeFromString<List<Streamable>>(encoded), isDownload)
+        }
         val nativeStream = unwrapStream(streamable)
-        // A manually selected server must never silently resolve through another provider.
-        // Otherwise Echo may display Qobuz FLAC while playing another provider's AAC.
-        return try {
-            extensions[index].client<TrackClient>().loadStreamableMedia(nativeStream, isDownload)
+        val primaryFailure = try {
+            return extensions[index].client<TrackClient>().loadStreamableMedia(nativeStream, isDownload)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            throw IllegalStateException(
-                "Combine: selected provider '${extensions[index].name}' failed to resolve " +
-                    "'${nativeStream.title ?: nativeStream.id}'. No automatic provider fallback was used. " +
-                    "Choose another server explicitly. Cause: ${error.javaClass.simpleName}",
-                error
-            )
+            error
+        }
+        val matchTrack = streamable.extras[MATCH_TRACK]?.let { encoded ->
+            tryProvider { Json.decodeFromString<Track>(encoded) }
+        }
+        if (matchTrack != null) {
+            for (extension in extensions.filterIndexed { i, _ -> i != index }) {
+                val matched = findTrackInStreamExtension(matchTrack, extension, isDownload) ?: continue
+                for (candidate in matched.servers.sortedByDescending { it.quality }) {
+                    val media = tryProvider {
+                        extension.client<TrackClient>().loadStreamableMedia(unwrapStream(candidate), isDownload)
+                    }
+                    if (media != null) return media
+                }
+            }
+        }
+        throw IllegalStateException(
+            "Combine: selected provider '${extensions[index].name}' failed and no matching alternative resolved. " +
+                "Cause: ${primaryFailure.javaClass.simpleName}",
+            primaryFailure
+        )
+    }
+
+    private fun providerServer(provider: MusicExtension, streams: List<Streamable>): Streamable {
+        val sorted = streams.sortedByDescending { it.quality }
+        return Streamable.server(sorted.first().id, 0, provider.name, mapOf(
+            STREAM_EXT_ID to provider.id,
+            PROVIDER_STREAMS to Json.encodeToString(sorted)
+        ))
+    }
+
+    private suspend fun loadProviderSources(
+        provider: MusicExtension, streams: List<Streamable>, isDownload: Boolean
+    ): Streamable.Media {
+        val client = provider.client<TrackClient>()
+        val started = System.nanoTime()
+        trace("sources START provider=${provider.id} nativeServers=${streams.size}")
+        try {
+            val media = streams.sortedByDescending { it.quality }.map { stream ->
+                val native = unwrapStream(stream)
+                val sourceStarted = System.nanoTime()
+                trace("native START provider=${provider.id} quality=${native.quality} title=${native.title}")
+                val loaded = client.loadStreamableMedia(native, isDownload)
+                trace("native END provider=${provider.id} elapsedMs=${(System.nanoTime() - sourceStarted) / 1000000}")
+                if (loaded is Streamable.Media.Server && !loaded.merged) {
+                    loaded.copy(sources = loaded.sources.mapIndexed { index, source ->
+                        val single = loaded.sources.size == 1
+                        val quality = if (source.quality == 0 && single) native.quality else source.quality
+                        val title = source.title?.takeIf { it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
+                            ?: native.title?.takeIf { single && it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
+                            ?: if (quality == 0) "Audio source ${index + 1}" else "Quality $quality"
+                        trace("source provider=${provider.id} type=${source.javaClass.simpleName} quality=$quality title=$title")
+                        when (source) {
+                            is Streamable.Source.Http -> source.copy(quality = quality, title = title)
+                            is Streamable.Source.Raw -> source.copy(quality = quality, title = title)
+                        }
+                    })
+                } else loaded
+            }
+            if (media.size == 1) return media.single()
+            val servers = media.map { it as? Streamable.Media.Server
+                ?: error("Combine: '${provider.name}' returned a non-audio server") }
+            require(servers.none { it.merged }) { "Combine: cannot combine merged sources from '${provider.name}'" }
+            return Streamable.Media.Server(servers.flatMap { it.sources }, merged = false)
+        } finally {
+            trace("sources END provider=${provider.id} elapsedMs=${(System.nanoTime() - started) / 1000000}")
         }
     }
 
