@@ -29,6 +29,7 @@ import dev.brahmkshatriya.echo.common.providers.MusicExtensionsProvider
 import dev.brahmkshatriya.echo.common.settings.Setting
 import dev.brahmkshatriya.echo.common.settings.SettingList
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
+import dev.brahmkshatriya.echo.common.settings.SettingTextInput
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -108,9 +109,12 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             val report = synchronized(diagnosticEvents) {
                 diagnosticEvents.joinToString("\n").ifBlank { "No events yet. Play a track and reopen settings." }
             }
-            settingsList.add(3, SettingList(
-                "Diagnostic Report", "combine_diagnostic_report", report,
-                listOf("Latest events"), listOf("report"), 0
+            settings.putString("combine_diagnostic_report", report)
+            settingsList.add(3, SettingTextInput(
+                "Diagnostic Report",
+                "combine_diagnostic_report",
+                "Open, select all and copy diagnostic logs.",
+                report
             ))
         }
 
