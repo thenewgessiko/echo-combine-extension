@@ -77,28 +77,28 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val metadataId = if (extensions.isEmpty()) null else getMetadataExtension().id
         val streamExtensions = extensions.filter { it.id != metadataId }
         val altIds = listOf("none") + streamExtensions.map { it.id }
-        val altNames = listOf("None") + streamExtensions.map { it.name }
+        val altNames = listOf(Localization.text("None")) + streamExtensions.map { it.name }
 
         val settingsList = mutableListOf<Setting>(
             SettingList(
-                "Metadata Extension",
+                Localization.text("Metadata Extension"),
                 KEY_METADATA_EXT,
-                "Extension to use for metadata (search, feed, album info, etc.)",
+                Localization.text("Extension to use for metadata (search, feed, album info, etc.)"),
                 extNames,
                 extIds,
                 0
             ),
             SettingSwitch(
-                "Priority Mode",
+                Localization.text("Priority Mode"),
                 KEY_FIRST_AVAILABLE,
-                "Search providers in priority order and stop at the first valid match. Disable to search all configured providers.",
+                Localization.text("Search providers in priority order and stop at the first valid match. Disable to search all configured providers."),
                 false
             ),
-            SettingSwitch("Diagnostic Mode (DEV)", KEY_DIAGNOSTICS, "Log provider searches, timing and source loads; include search details in errors", false),
+            SettingSwitch(Localization.text("Diagnostic Mode (DEV)"), KEY_DIAGNOSTICS, Localization.text("Log provider searches, timing and source loads; include search details in errors"), false),
             SettingList(
-                "Preferred Stream Extension",
+                Localization.text("Preferred Stream Extension"),
                 KEY_STREAM_EXT,
-                "The primary extension to use for audio streaming",
+                Localization.text("The primary extension to use for audio streaming"),
                 altNames,
                 altIds,
                 0
@@ -107,13 +107,13 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
         if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
             val report = synchronized(diagnosticEvents) {
-                diagnosticEvents.joinToString("\n").ifBlank { "No events yet. Play a track and reopen settings." }
+                diagnosticEvents.joinToString("\n").ifBlank { Localization.text("No events yet. Play a track and reopen settings.") }
             }
             settings.putString("combine_diagnostic_report", report)
             settingsList.add(3, SettingTextInput(
-                "Diagnostic Report",
+                Localization.text("Diagnostic Report"),
                 "combine_diagnostic_report",
-                "Open, select all and copy diagnostic logs.",
+                Localization.text("Open, select all and copy diagnostic logs."),
                 report
             ))
         }
@@ -126,9 +126,9 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 val currentKey = "${KEY_STREAM_EXT}_${i + 1}"
                 settingsList.add(
                     SettingList(
-                        "${suffixes[i]} Alternative Stream Extension",
+                        Localization.alternative(i + 2),
                         currentKey,
-                        "Backup extension if the previous ones fail to find the track",
+                        Localization.text("Backup extension if the previous ones fail to find the track"),
                         altNames,
                         altIds,
                         0
@@ -197,7 +197,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 val match = exts.find { it.id in setValues }
                 if (match != null) return match
             }
-            return exts.firstOrNull() ?: throw Exception("No music extensions installed")
+            return exts.firstOrNull() ?: throw Exception(Localization.text("No music extensions installed"))
         }
 
         val match = exts.find { it.id == selectedValue || it.name == selectedValue }
@@ -208,7 +208,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             return exts[index]
         }
 
-        return exts.firstOrNull() ?: throw Exception("No music extensions installed")
+        return exts.firstOrNull() ?: throw Exception(Localization.text("No music extensions installed"))
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -224,7 +224,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     override suspend fun loadLibraryFeed(): Feed<Shelf> {
         val client = getMetadataExtension().clientOrNull<LibraryFeedClient>()
-            ?: throw Exception("The selected metadata extension does not support the Library feed.")
+            ?: throw Exception(Localization.text("The selected metadata extension does not support the Library feed."))
         return client.loadLibraryFeed()
     }
 
@@ -378,7 +378,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                         val quality = if (source.quality == 0 && single) native.quality else source.quality
                         val title = source.title?.takeIf { it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
                             ?: native.title?.takeIf { single && it.isNotBlank() && it != "Quality 0" && it != "Qualità 0" }
-                            ?: if (quality == 0) "Audio source ${index + 1}" else "Quality $quality"
+                            ?: if (quality == 0) Localization.numbered("Audio source {number}", index + 1) else Localization.numbered("Quality {number}", quality)
                         trace("source provider=${provider.id} type=${source.javaClass.simpleName} quality=$quality title=$title")
                         when (source) {
                             is Streamable.Source.Http -> source.copy(quality = quality, title = title)
@@ -601,23 +601,23 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     override suspend fun loadTracks(playlist: Playlist): Feed<Track> = getMetadataExtension().client<PlaylistClient>().loadTracks(playlist)
     override suspend fun loadFeed(playlist: Playlist): Feed<Shelf>? = getMetadataExtension().client<PlaylistClient>().loadFeed(playlist)
     override suspend fun listEditablePlaylists(track: Track?): List<Pair<Playlist, Boolean>> = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.listEditablePlaylists(track) ?: emptyList()
-    override suspend fun createPlaylist(title: String, description: String?): Playlist = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.createPlaylist(title, description) ?: throw Exception("Not supported")
-    override suspend fun addTracksToPlaylist(playlist: Playlist, tracks: List<Track>, index: Int, new: List<Track>) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.addTracksToPlaylist(playlist, tracks, index, new) ?: throw Exception("Not supported")
-    override suspend fun removeTracksFromPlaylist(playlist: Playlist, tracks: List<Track>, indexes: List<Int>) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.removeTracksFromPlaylist(playlist, tracks, indexes) ?: throw Exception("Not supported")
-    override suspend fun moveTrackInPlaylist(playlist: Playlist, tracks: List<Track>, fromIndex: Int, toIndex: Int) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.moveTrackInPlaylist(playlist, tracks, fromIndex, toIndex) ?: throw Exception("Not supported")
-    override suspend fun editPlaylistMetadata(playlist: Playlist, title: String, description: String?) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.editPlaylistMetadata(playlist, title, description) ?: throw Exception("Not supported")
-    override suspend fun deletePlaylist(playlist: Playlist) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.deletePlaylist(playlist) ?: throw Exception("Not supported")
+    override suspend fun createPlaylist(title: String, description: String?): Playlist = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.createPlaylist(title, description) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun addTracksToPlaylist(playlist: Playlist, tracks: List<Track>, index: Int, new: List<Track>) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.addTracksToPlaylist(playlist, tracks, index, new) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun removeTracksFromPlaylist(playlist: Playlist, tracks: List<Track>, indexes: List<Int>) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.removeTracksFromPlaylist(playlist, tracks, indexes) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun moveTrackInPlaylist(playlist: Playlist, tracks: List<Track>, fromIndex: Int, toIndex: Int) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.moveTrackInPlaylist(playlist, tracks, fromIndex, toIndex) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun editPlaylistMetadata(playlist: Playlist, title: String, description: String?) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.editPlaylistMetadata(playlist, title, description) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun deletePlaylist(playlist: Playlist) = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.deletePlaylist(playlist) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun isItemSaved(item: EchoMediaItem): Boolean = getMetadataExtension().clientOrNull<SaveClient>()?.isItemSaved(item) ?: false
-    override suspend fun saveToLibrary(item: EchoMediaItem, shouldSave: Boolean) = getMetadataExtension().clientOrNull<SaveClient>()?.saveToLibrary(item, shouldSave) ?: throw Exception("Not supported")
+    override suspend fun saveToLibrary(item: EchoMediaItem, shouldSave: Boolean) = getMetadataExtension().clientOrNull<SaveClient>()?.saveToLibrary(item, shouldSave) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun isItemLiked(item: EchoMediaItem): Boolean = getMetadataExtension().clientOrNull<LikeClient>()?.isItemLiked(item) ?: false
-    override suspend fun likeItem(item: EchoMediaItem, shouldLike: Boolean) = getMetadataExtension().clientOrNull<LikeClient>()?.likeItem(item, shouldLike) ?: throw Exception("Not supported")
-    override suspend fun onShare(item: EchoMediaItem): String = getMetadataExtension().clientOrNull<ShareClient>()?.onShare(item) ?: throw Exception("Not supported")
+    override suspend fun likeItem(item: EchoMediaItem, shouldLike: Boolean) = getMetadataExtension().clientOrNull<LikeClient>()?.likeItem(item, shouldLike) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun onShare(item: EchoMediaItem): String = getMetadataExtension().clientOrNull<ShareClient>()?.onShare(item) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun isFollowing(item: EchoMediaItem): Boolean = getMetadataExtension().clientOrNull<FollowClient>()?.isFollowing(item) ?: false
-    override suspend fun followItem(item: EchoMediaItem, shouldFollow: Boolean) = getMetadataExtension().clientOrNull<FollowClient>()?.followItem(item, shouldFollow) ?: throw Exception("Not supported")
+    override suspend fun followItem(item: EchoMediaItem, shouldFollow: Boolean) = getMetadataExtension().clientOrNull<FollowClient>()?.followItem(item, shouldFollow) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun getFollowersCount(item: EchoMediaItem): Long? = getMetadataExtension().clientOrNull<FollowClient>()?.getFollowersCount(item)
     override suspend fun isItemHidden(item: EchoMediaItem): Boolean = getMetadataExtension().clientOrNull<HideClient>()?.isItemHidden(item) ?: false
-    override suspend fun hideItem(item: EchoMediaItem, shouldHide: Boolean) = getMetadataExtension().clientOrNull<HideClient>()?.hideItem(item, shouldHide) ?: throw Exception("Not supported")
-    override suspend fun radio(item: EchoMediaItem, context: EchoMediaItem?): Radio = getMetadataExtension().clientOrNull<RadioClient>()?.radio(item, context) ?: throw Exception("Not supported")
-    override suspend fun loadRadio(radio: Radio): Radio = getMetadataExtension().clientOrNull<RadioClient>()?.loadRadio(radio) ?: throw Exception("Not supported")
-    override suspend fun loadTracks(radio: Radio): Feed<Track> = getMetadataExtension().clientOrNull<RadioClient>()?.loadTracks(radio) ?: throw Exception("Not supported")
+    override suspend fun hideItem(item: EchoMediaItem, shouldHide: Boolean) = getMetadataExtension().clientOrNull<HideClient>()?.hideItem(item, shouldHide) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun radio(item: EchoMediaItem, context: EchoMediaItem?): Radio = getMetadataExtension().clientOrNull<RadioClient>()?.radio(item, context) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun loadRadio(radio: Radio): Radio = getMetadataExtension().clientOrNull<RadioClient>()?.loadRadio(radio) ?: throw Exception(Localization.text("Not supported"))
+    override suspend fun loadTracks(radio: Radio): Feed<Track> = getMetadataExtension().clientOrNull<RadioClient>()?.loadTracks(radio) ?: throw Exception(Localization.text("Not supported"))
 }
