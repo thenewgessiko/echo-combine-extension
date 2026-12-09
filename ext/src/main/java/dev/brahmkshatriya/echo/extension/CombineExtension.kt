@@ -27,6 +27,7 @@ import dev.brahmkshatriya.echo.common.models.Streamable
 import dev.brahmkshatriya.echo.common.models.Track
 import dev.brahmkshatriya.echo.common.providers.MusicExtensionsProvider
 import dev.brahmkshatriya.echo.common.settings.Setting
+import dev.brahmkshatriya.echo.common.settings.SettingOnClick
 import dev.brahmkshatriya.echo.common.settings.SettingList
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
 import dev.brahmkshatriya.echo.common.settings.SettingTextInput
@@ -42,7 +43,7 @@ import kotlinx.serialization.json.Json
 import java.text.Normalizer
 import java.util.Locale
 
-class CombineExtension : ExtensionClient, MusicExtensionsProvider,
+open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     HomeFeedClient, SearchFeedClient, TrackClient,
     AlbumClient, ArtistClient, PlaylistClient, PlaylistEditClient,
     SaveClient, LikeClient, ShareClient, FollowClient, HideClient, RadioClient,
@@ -156,6 +157,34 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return track.copy(streamables = emptyList())
     }
 
+    private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
+        buildString {
+            appendLine("Combine Diagnostic Report v1.0.5-dev.3")
+            appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
+            appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
+            appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")
+            diagnosticCounts.forEach { (key, value) -> appendLine("$key: $value") }
+            activeRequests.forEach { (id, value) -> appendLine("REQ-$id ${value.first} activeMs=${(System.nanoTime() - value.second) / 1000000}") }
+            appendLine("Recent events (${diagnosticEvents.size}/200)")
+            append(diagnosticEvents.joinToString("\n"))
+        }
+    }
+    @Volatile private var diagnosticActionStatus: String? = null
+    protected open suspend fun copyDiagnosticReport(report: String): Boolean = false
+    protected open suspend fun exportDiagnosticReport(report: String): String? = null
+
+    private suspend fun runDiagnosticAction(export: Boolean) {
+        if (settings.getBoolean(KEY_DIAGNOSTICS) != true) return
+        val report = freshDiagnosticReport()
+        diagnosticActionStatus = if (export) {
+            exportDiagnosticReport(report)?.let { DiagnosticLabels.text("Diagnostic report saved:") + " " + it }
+                ?: DiagnosticLabels.text("Export unavailable. Use copy or the report text field.")
+        } else {
+            if (copyDiagnosticReport(report)) DiagnosticLabels.text("Diagnostic report copied.")
+            else DiagnosticLabels.text("Copy unavailable. Use the report text field.")
+        }
+    }
+
     override fun setSettings(settings: Settings) {
         this.settings = settings
     }
@@ -197,25 +226,18 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         )
 
         if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
-            val report = synchronized(diagnosticEvents) {
-                buildString {
-                    appendLine("Combine Diagnostic Report v1.0.5-dev.2")
-                    appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
-                    appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
-                    appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")
-                    diagnosticCounts.forEach { (key, value) -> appendLine("$key: $value") }
-                    activeRequests.forEach { (id, value) -> appendLine("REQ-$id ${value.first} activeMs=${(System.nanoTime() - value.second) / 1000000}") }
-                    appendLine("Recent events (${diagnosticEvents.size}/200)")
-                    append(diagnosticEvents.joinToString("\n"))
-                }
-            }
+            val report = freshDiagnosticReport()
             settings.putString("combine_diagnostic_report", report)
             settingsList.add(3, SettingTextInput(
                 Localization.text("Diagnostic Report"),
                 "combine_diagnostic_report",
-                Localization.text("Open, select all and copy diagnostic logs."),
+                diagnosticActionStatus ?: Localization.text("Open, select all and copy diagnostic logs."),
                 report
             ))
+            settingsList.add(4, SettingOnClick(DiagnosticLabels.text("Copy diagnostic report"), "combine_copy_diagnostic_report",
+                DiagnosticLabels.text("Copy the latest complete report to the clipboard")) { runDiagnosticAction(false) })
+            settingsList.add(5, SettingOnClick(DiagnosticLabels.text("Export diagnostic report (.txt)"), "combine_export_diagnostic_report",
+                DiagnosticLabels.text("Save the latest report in Downloads (Android 10+)")) { runDiagnosticAction(true) })
         }
 
         var lastKey = KEY_STREAM_EXT
