@@ -32,6 +32,9 @@ import dev.brahmkshatriya.echo.common.settings.SettingSwitch
 import dev.brahmkshatriya.echo.common.settings.SettingTextInput
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.encodeToString
@@ -70,7 +73,8 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     private var requestSequence = 0L
     private var peakRequests = 0
     private var sessionStarted = System.currentTimeMillis()
-    private val metadataCooldown = mutableMapOf<String, Long>()
+    private val metadataGate = Mutex()
+    private var metadataCooldownUntil = 0L
 
     private fun count(key: String) {
         if (settings.getBoolean(KEY_DIAGNOSTICS) != true) return
@@ -106,24 +110,50 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     private suspend fun loadMetadataGuarded(provider: String, client: TrackClient, track: Track, isDownload: Boolean): Track {
-        val remaining = synchronized(metadataCooldown) { (metadataCooldown[provider] ?: 0L) - System.nanoTime() }
-        if (remaining > 0) {
-            count("metadata cooldown blocked")
-            trace("metadata COOLDOWN provider=$provider remainingMs=${remaining / 1000000}")
-            kotlinx.coroutines.delay(minOf(2000L, remaining / 1000000))
-            throw java.io.IOException("Metadata provider temporarily unavailable; retry playback later")
-        }
-        try {
-            return client.loadTrack(track, isDownload)
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            if (generateSequence(e as Throwable?) { it.cause }.take(8).any { it.message?.contains("Failed to fetch valid Spotify secrets from site", ignoreCase = true) == true }) {
-                synchronized(metadataCooldown) { metadataCooldown[provider] = System.nanoTime() + 15_000_000_000L }
-                count("metadata authentication failures")
-                trace("metadata AUTH_FAILURE provider=$provider cooldownMs=15000")
+        // Only Spotify's known temporary authentication failures are eligible.
+        if (!provider.equals("spotify", ignoreCase = true)) return client.loadTrack(track, isDownload)
+        return metadataGate.withLock {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val remaining = metadataCooldownUntil - System.nanoTime()
+            if (metadataCooldownUntil != 0L && remaining > 0) {
+                count("metadata spotify cooldown blocked")
+                return@withLock metadataFallback(track, java.io.IOException("Spotify authentication temporarily unavailable (cooldown)"))
             }
-            throw e
+            try {
+                val loaded = observe("metadata spotify remote") { client.loadTrack(track, isDownload) }
+                if (metadataCooldownUntil != 0L) {
+                    count("metadata spotify recovered")
+                    trace("metadata RECOVERED provider=spotify")
+                }
+                metadataCooldownUntil = 0L
+                loaded
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val causes = generateSequence(e as Throwable?) { it.cause }.take(8).toList()
+                causes.filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
+                if (causes.none {
+                    it.javaClass.simpleName == "SpotifyAuthenticationUnavailable" ||
+                        it.message?.contains("Spotify authentication temporarily unavailable", ignoreCase = true) == true ||
+                        it.message?.contains("Failed to fetch valid Spotify secrets from site", ignoreCase = true) == true
+                }) throw e
+                metadataCooldownUntil = System.nanoTime() + 15_000_000_000L
+                count("metadata spotify authentication failures")
+                trace("metadata AUTH_FAILURE provider=spotify cooldownMs=15000")
+                metadataFallback(track, e)
+            }
         }
+    }
+
+    private fun metadataFallback(track: Track, error: Exception): Track {
+        if (track.id.isBlank() || track.title.isBlank() || track.artists.none { it.name.isNotBlank() }) {
+            count("metadata spotify fallback rejected")
+            trace("metadata FALLBACK_REJECTED provider=spotify insufficient metadata")
+            throw error
+        }
+        count("metadata spotify fallback used")
+        trace("metadata FALLBACK provider=spotify track=${track.id}")
+        return track.copy(streamables = emptyList())
     }
 
     override fun setSettings(settings: Settings) {
@@ -169,7 +199,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
             val report = synchronized(diagnosticEvents) {
                 buildString {
-                    appendLine("Combine Diagnostic Report v1.0.5-dev.1")
+                    appendLine("Combine Diagnostic Report v1.0.5-dev.2")
                     appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
                     appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
                     appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")

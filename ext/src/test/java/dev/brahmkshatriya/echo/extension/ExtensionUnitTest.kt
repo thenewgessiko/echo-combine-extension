@@ -27,6 +27,7 @@ class ExtensionUnitTest {
         var searches = 0
         var lastQuery: String? = null
         var loadFailure: Exception? = null
+        var trackLoads = 0
         var searchFailure: Exception? = null
         var mediaFailure: Exception? = null
         var searchFeed: Feed<Shelf>? = null
@@ -46,6 +47,7 @@ class ExtensionUnitTest {
         }
 
         override suspend fun loadTrack(track: Track, isDownload: Boolean): Track {
+            trackLoads++
             download = isDownload
             loadFailure?.let { throw it }
             if (track.id in unplayableIds) return track.copy(streamables = emptyList())
@@ -77,6 +79,45 @@ class ExtensionUnitTest {
         putString(CombineExtension.KEY_METADATA_EXT, "metadata")
         putString(CombineExtension.KEY_STREAM_EXT, "audio")
         putBoolean(CombineExtension.KEY_FIRST_AVAILABLE, firstAvailable)
+    }
+
+    @Test
+    fun spotifyCooldownUsesPlaylistMetadataAndKeepsPriority() = runTest {
+        val metadata = Provider().apply {
+            loadFailure = java.io.IOException("Spotify authentication temporarily unavailable (cooldown)")
+        }
+        val audio = Provider(listOf(track(id = "audio-track")))
+        val backup = Provider(listOf(track(id = "backup-track")))
+        val config = settings(true).apply {
+            putString(CombineExtension.KEY_METADATA_EXT, "spotify")
+            putString("stream_extension_1", "backup")
+        }
+        val combine = combine(config, "spotify" to metadata, "audio" to audio, "backup" to backup)
+        repeat(30) { index ->
+            val wanted = track(id = "spotify:track:$index")
+            val loaded = combine.loadTrack(wanted, false)
+            assertEquals(wanted.id, loaded.id)
+            assertEquals(listOf("audio", "backup"), loaded.servers.map { it.extras["stream_ext_id"] })
+        }
+        assertEquals(1, metadata.trackLoads)
+        assertEquals(30, audio.searches)
+        assertEquals(0, backup.searches)
+    }
+
+    @Test
+    fun spotifyUnrelatedErrorsAndCancellationAreNotMasked() = runTest {
+        val metadata = Provider()
+        val audio = Provider(listOf(track()))
+        val config = settings(true).apply { putString(CombineExtension.KEY_METADATA_EXT, "spotify") }
+        val combine = combine(config, "spotify" to metadata, "audio" to audio)
+        for (error in listOf(IllegalStateException("unrelated"), CancellationException("cancelled"))) {
+            metadata.loadFailure = error
+            try {
+                combine.loadTrack(track(), false)
+                fail("Expected original failure")
+            } catch (actual: Exception) { assertSame(error, actual) }
+        }
+        assertEquals(0, audio.searches)
     }
 
     @Test
