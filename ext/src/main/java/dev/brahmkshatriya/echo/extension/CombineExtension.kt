@@ -34,6 +34,7 @@ import dev.brahmkshatriya.echo.common.settings.SettingTextInput
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -159,7 +160,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.5-dev.3")
+            appendLine("Combine Diagnostic Report v1.0.5-dev.4")
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
             appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
             appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")
@@ -549,9 +550,24 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     override suspend fun loadFeed(track: Track): Feed<Shelf>? = getMetadataExtension().client<TrackClient>().loadFeed(track)
 
     private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null): Track? = observe("search ${streamExt.id}") {
-        findTrackInternal(metaTrack, streamExt, isDownload, diagnostics).also {
-            count("search ${streamExt.id} ${if (it == null) "unresolved" else "found"}")
-            trace("search RESULT provider=${streamExt.id} found=${it != null}")
+        val started = System.nanoTime()
+        try {
+            findTrackInternal(metaTrack, streamExt, isDownload, diagnostics).also {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                count("search ${streamExt.id} ${if (it == null) "unresolved" else "found"}")
+                trace("search RESULT provider=${streamExt.id} found=${it != null}")
+            }
+        } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
+            // An inner timeout leaves this coroutine active; a parent timeout does not.
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+                count("search ${streamExt.id} external timeout")
+                trace("search EXTERNAL_TIMEOUT provider=${streamExt.id} elapsedMs=${(System.nanoTime() - started) / 1000000}")
+                throw error
+            }
+            count("search ${streamExt.id} provider timeout")
+            trace("search PROVIDER_TIMEOUT provider=${streamExt.id} elapsedMs=${(System.nanoTime() - started) / 1000000}")
+            diagnostics?.add("[${streamExt.name}] Provider search timed out")
+            null
         }
     }
 
@@ -560,10 +576,16 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         note("Starting provider search")
         suspend fun <T> diagnose(operation: String, block: suspend () -> T): T? {
             return try {
-                block()
+                val started = System.nanoTime()
+                trace("search PHASE_START provider=${streamExt.id} phase=$operation")
+                try { block() } finally {
+                    trace("search PHASE_END provider=${streamExt.id} phase=$operation elapsedMs=${(System.nanoTime() - started) / 1000000}")
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                generateSequence(error as Throwable?) { it.cause }.take(8)
+                    .filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
                 val chain = generateSequence(error as Throwable?) { it.cause }
                     .take(4)
                     .joinToString(" <- ") { cause ->
@@ -728,6 +750,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     } catch (error: CancellationException) {
         throw error
     } catch (error: Exception) {
+        generateSequence(error as Throwable?) { it.cause }.take(8)
+            .filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
         count("provider operation errors")
         trace("provider operation ERROR type=${error.javaClass.simpleName}")
         null

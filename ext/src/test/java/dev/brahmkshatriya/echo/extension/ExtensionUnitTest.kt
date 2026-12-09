@@ -82,6 +82,24 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun providerTimeoutAllowsSequentialBackupButParentTimeoutDoesNot() = runTest {
+        val audio = Provider(listOf(track())).apply {
+            beforeSearch = { kotlinx.coroutines.withTimeout(10L) { delay(100L) } }
+        }
+        val backup = Provider(listOf(track(id = "backup")))
+        val config = settings(true).apply { putString("stream_extension_1", "backup") }
+        val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+        assertEquals("backup", combine.loadTrack(track(), false).servers.first().id)
+        assertEquals(1, backup.searches)
+        audio.beforeSearch = { delay(100L) }
+        try {
+            kotlinx.coroutines.withTimeout(10L) { combine.loadTrack(track(), false) }
+            fail("Expected parent timeout")
+        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {}
+        assertEquals(1, backup.searches)
+    }
+
+    @Test
     fun spotifyCooldownUsesPlaylistMetadataAndKeepsPriority() = runTest {
         val metadata = Provider().apply {
             loadFailure = java.io.IOException("Spotify authentication temporarily unavailable (cooldown)")
