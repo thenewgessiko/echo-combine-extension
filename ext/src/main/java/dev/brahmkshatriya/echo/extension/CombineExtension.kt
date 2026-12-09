@@ -64,6 +64,67 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private lateinit var settings: Settings
     private val diagnosticEvents = ArrayDeque<String>()
+    private val diagnosticCounts = linkedMapOf<String, Long>()
+    private val diagnosticTracks = mutableSetOf<String>()
+    private val activeRequests = linkedMapOf<Long, Pair<String, Long>>()
+    private var requestSequence = 0L
+    private var peakRequests = 0
+    private var sessionStarted = System.currentTimeMillis()
+    private val metadataCooldown = mutableMapOf<String, Long>()
+
+    private fun count(key: String) {
+        if (settings.getBoolean(KEY_DIAGNOSTICS) != true) return
+        synchronized(diagnosticEvents) { diagnosticCounts[key] = (diagnosticCounts[key] ?: 0L) + 1L }
+    }
+
+    private suspend fun <T> observe(kind: String, block: suspend () -> T): T {
+        if (settings.getBoolean(KEY_DIAGNOSTICS) != true) return block()
+        val started = System.nanoTime()
+        val id = synchronized(diagnosticEvents) {
+            (++requestSequence).also {
+                activeRequests[it] = kind to started
+                peakRequests = maxOf(peakRequests, activeRequests.size)
+            }
+        }
+        count("$kind requests")
+        trace("REQ-$id $kind START")
+        try {
+            return block().also { count("$kind success"); trace("REQ-$id $kind SUCCESS") }
+        } catch (e: CancellationException) {
+            count("$kind cancelled")
+            if (e is kotlinx.coroutines.TimeoutCancellationException) count("$kind timeout")
+            trace("REQ-$id $kind CANCELLED type=${e.javaClass.simpleName}")
+            throw e
+        } catch (e: Exception) {
+            count("$kind errors")
+            trace("REQ-$id $kind ERROR types=" + generateSequence(e as Throwable?) { it.cause }.take(5).joinToString(" <- ") { it.javaClass.simpleName })
+            throw e
+        } finally {
+            synchronized(diagnosticEvents) { activeRequests.remove(id) }
+            trace("REQ-$id $kind END elapsedMs=${(System.nanoTime() - started) / 1000000}")
+        }
+    }
+
+    private suspend fun loadMetadataGuarded(provider: String, client: TrackClient, track: Track, isDownload: Boolean): Track {
+        val remaining = synchronized(metadataCooldown) { (metadataCooldown[provider] ?: 0L) - System.nanoTime() }
+        if (remaining > 0) {
+            count("metadata cooldown blocked")
+            trace("metadata COOLDOWN provider=$provider remainingMs=${remaining / 1000000}")
+            kotlinx.coroutines.delay(minOf(2000L, remaining / 1000000))
+            throw java.io.IOException("Metadata provider temporarily unavailable; retry playback later")
+        }
+        try {
+            return client.loadTrack(track, isDownload)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (generateSequence(e as Throwable?) { it.cause }.take(8).any { it.message?.contains("Failed to fetch valid Spotify secrets from site", ignoreCase = true) == true }) {
+                synchronized(metadataCooldown) { metadataCooldown[provider] = System.nanoTime() + 15_000_000_000L }
+                count("metadata authentication failures")
+                trace("metadata AUTH_FAILURE provider=$provider cooldownMs=15000")
+            }
+            throw e
+        }
+    }
 
     override fun setSettings(settings: Settings) {
         this.settings = settings
@@ -107,7 +168,16 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
         if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
             val report = synchronized(diagnosticEvents) {
-                diagnosticEvents.joinToString("\n").ifBlank { Localization.text("No events yet. Play a track and reopen settings.") }
+                buildString {
+                    appendLine("Combine Diagnostic Report v1.0.5-dev.1")
+                    appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
+                    appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
+                    appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")
+                    diagnosticCounts.forEach { (key, value) -> appendLine("$key: $value") }
+                    activeRequests.forEach { (id, value) -> appendLine("REQ-$id ${value.first} activeMs=${(System.nanoTime() - value.second) / 1000000}") }
+                    appendLine("Recent events (${diagnosticEvents.size}/200)")
+                    append(diagnosticEvents.joinToString("\n"))
+                }
             }
             settings.putString("combine_diagnostic_report", report)
             settingsList.add(3, SettingTextInput(
@@ -235,18 +305,24 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             val event = "${System.currentTimeMillis()} $message"
             synchronized(diagnosticEvents) {
                 diagnosticEvents.addLast(event)
-                while (diagnosticEvents.size > 40) diagnosticEvents.removeFirst()
+                while (diagnosticEvents.size > 200) diagnosticEvents.removeFirst()
             }
             println("CombineDEV $event")
         }
     }
 
-    override suspend fun loadTrack(track: Track, isDownload: Boolean): Track {
+    override suspend fun loadTrack(track: Track, isDownload: Boolean): Track = observe("track") {
+        loadTrackInternal(track, isDownload).also {
+            if (settings.getBoolean(KEY_DIAGNOSTICS) == true) synchronized(diagnosticEvents) { diagnosticTracks.add(track.id) }
+        }
+    }
+
+    private suspend fun loadTrackInternal(track: Track, isDownload: Boolean): Track {
         val metaExt = getMetadataExtension()
         val metaClient = metaExt.client<TrackClient>()
         val metaStarted = System.nanoTime()
         trace("metadata START track=${track.id}")
-        val metaTrack = metaClient.loadTrack(track, isDownload)
+        val metaTrack = observe("metadata ${metaExt.id}") { loadMetadataGuarded(metaExt.id, metaClient, track, isDownload) }
         trace("metadata END elapsedMs=${(System.nanoTime() - metaStarted) / 1000000}")
 
         val streamExts = getStreamExtensions()
@@ -304,7 +380,11 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return emptyList()
     }
 
-    override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media {
+    override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media = observe("media ${streamable.extras[STREAM_EXT_ID]}") {
+        loadMediaInternal(streamable, isDownload)
+    }
+
+    private suspend fun loadMediaInternal(streamable: Streamable, isDownload: Boolean): Streamable.Media {
         val extensions = getStreamExtensions()
         val index = extensions.indexOfFirst { it.id == streamable.extras[STREAM_EXT_ID] }
         require(index >= 0) { "Stream has no configured audio provider. Reload the track and check Combine settings." }
@@ -370,7 +450,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 val native = unwrapStream(stream)
                 val sourceStarted = System.nanoTime()
                 trace("native START provider=${provider.id} quality=${native.quality} title=${native.title}")
-                val loaded = client.loadStreamableMedia(native, isDownload)
+                val loaded = observe("native ${provider.id}") { client.loadStreamableMedia(native, isDownload) }
                 trace("native END provider=${provider.id} elapsedMs=${(System.nanoTime() - sourceStarted) / 1000000}")
                 if (loaded is Streamable.Media.Server && !loaded.merged) {
                     loaded.copy(sources = loaded.sources.mapIndexed { index, source ->
@@ -416,7 +496,14 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     override suspend fun loadFeed(track: Track): Feed<Shelf>? = getMetadataExtension().client<TrackClient>().loadFeed(track)
 
-    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null): Track? = tryProvider {
+    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null): Track? = observe("search ${streamExt.id}") {
+        findTrackInternal(metaTrack, streamExt, isDownload, diagnostics).also {
+            count("search ${streamExt.id} ${if (it == null) "unresolved" else "found"}")
+            trace("search RESULT provider=${streamExt.id} found=${it != null}")
+        }
+    }
+
+    private suspend fun findTrackInternal(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>?): Track? = tryProvider {
         fun note(message: String) { diagnostics?.let { synchronized(it) { it.add("[${streamExt.name}] $message") } } }
         note("Starting provider search")
         suspend fun <T> diagnose(operation: String, block: suspend () -> T): T? {
@@ -588,7 +675,9 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         block()
     } catch (error: CancellationException) {
         throw error
-    } catch (_: Exception) {
+    } catch (error: Exception) {
+        count("provider operation errors")
+        trace("provider operation ERROR type=${error.javaClass.simpleName}")
         null
     }
 
