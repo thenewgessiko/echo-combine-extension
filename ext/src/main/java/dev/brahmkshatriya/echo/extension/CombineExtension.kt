@@ -249,36 +249,6 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         else -> "Developer"
     }
 
-    private val modeLock = Mutex()
-
-    private fun selectedMode(): String = if (settings.getBoolean(KEY_FIRST_AVAILABLE) == true) "priority"
-        else if (settings.getBoolean("combine_mode_unselected") == true) "none" else "classic"
-
-    private fun modeButton(priority: Boolean): SettingOnClick {
-        val target = if (priority) "priority" else "classic"
-        val current = selectedMode()
-        val status = when (current) {
-            target -> "Mode active"
-            "none" -> "Mode inactive"
-            else -> "Mode locked"
-        }
-        return SettingOnClick(Localization.text(if (priority) "Priority Mode" else "Classic Mode"),
-            "combine_mode_$target", Localization.text(status)) {
-            modeLock.withLock {
-                when (selectedMode()) {
-                    target -> {
-                        settings.putBoolean("combine_mode_unselected", true)
-                        settings.putBoolean(KEY_FIRST_AVAILABLE, false)
-                    }
-                    "none" -> {
-                        settings.putBoolean(KEY_FIRST_AVAILABLE, priority)
-                        settings.putBoolean("combine_mode_unselected", false)
-                    }
-                }
-            }
-        }
-    }
-
     override suspend fun getSettingItems(): List<Setting> {
         val extensions = awaitExtensions()
         val extIds = extensions.map { it.id }
@@ -298,8 +268,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 extIds,
                 0
             ),
-            modeButton(false),
-            modeButton(true),
+            SettingSwitch(
+                Localization.text("Priority Mode"),
+                KEY_FIRST_AVAILABLE,
+                Localization.text("Search providers in priority order and stop at the first valid match. Disable to search all configured providers."),
+                false
+            ),
             SettingList(
                 Localization.text("Preferred Stream Extension"),
                 KEY_STREAM_EXT,

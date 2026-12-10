@@ -119,26 +119,15 @@ class ExtensionUnitTest {
     }
 
     @Test
-    fun modeButtonsAreMutuallyExclusiveAndPreserveExistingPreference() = runTest {
+    fun prioritySwitchPreservesExistingPreference() = runTest {
         for (initial in listOf(false, true)) {
             val config = settings(initial)
             val combine = combine(config, "metadata" to Provider(), "audio" to Provider())
-            suspend fun click(mode: String) {
-                combine.getSettingItems().filterIsInstance<dev.brahmkshatriya.echo.common.settings.SettingOnClick>()
-                    .single { it.key == "combine_mode_$mode" }.onClick()
-            }
-            val active = if (initial) "priority" else "classic"
-            val other = if (initial) "classic" else "priority"
-            click(other)
+            val mode = combine.getSettingItems()
+                .filterIsInstance<dev.brahmkshatriya.echo.common.settings.SettingSwitch>()
+                .single { it.key == CombineExtension.KEY_FIRST_AVAILABLE }
+            assertFalse(mode.defaultValue)
             assertEquals(initial, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
-            click(active)
-            assertEquals(true, config.getBoolean("combine_mode_unselected"))
-            assertEquals(false, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
-            click(other)
-            assertEquals(!initial, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
-            assertEquals(false, config.getBoolean("combine_mode_unselected"))
-            click(active)
-            assertEquals(!initial, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
         }
     }
 
