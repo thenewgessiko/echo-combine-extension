@@ -34,6 +34,11 @@ import dev.brahmkshatriya.echo.common.settings.SettingSwitch
 import dev.brahmkshatriya.echo.common.settings.SettingTextInput
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
@@ -196,7 +201,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.5-dev.7")
+            appendLine("Combine Diagnostic Report v1.0.5-dev.8")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -444,10 +449,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val allStreamables = if (isFirstAvailable) {
             selectFirstFound(metaTrack, streamExts, isDownload, diagnostics)
         } else {
-            streamExts.flatMap { ext ->
-                findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)
-                    ?.streamables.orEmpty().sortedByDescending { it.quality }
-            }
+            searchClassic(metaTrack, streamExts, isDownload, diagnostics)
         }.let { streams ->
             // Echo sorts by quality: compact ranks preserve provider priority without overflow.
             streams.mapIndexed { index, stream -> stream.copy(quality = streams.size - index) }
@@ -461,6 +463,26 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         }
         if (allStreamables.isEmpty() && diagnostics != null) throw IllegalStateException("Combine diagnostics:\n" + diagnostics.joinToString("\n").take(4000))
         return metaTrack.copy(streamables = allStreamables)
+    }
+
+    // Shared across Classic track loads, not used by Priority Mode.
+    private val classicSearchSlots = Semaphore(4)
+
+    private suspend fun searchClassic(
+        metaTrack: Track, exts: List<MusicExtension>, isDownload: Boolean,
+        diagnostics: MutableList<String>?
+    ): List<Streamable> = coroutineScope {
+        trace("classic START providers=${exts.size} concurrency=4")
+        val results = exts.map { ext ->
+            async {
+                classicSearchSlots.withPermit {
+                    findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)
+                        ?.streamables.orEmpty().sortedByDescending { it.quality }
+                }
+            }
+        }.awaitAll().flatten()
+        trace("classic END providers=${exts.size} streams=${results.size}")
+        results
     }
 
     private suspend fun selectFirstFound(

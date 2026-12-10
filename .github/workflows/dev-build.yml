@@ -1,4 +1,4 @@
-name: DEV snapshot v1.0.5-dev.7
+name: DEV snapshot v1.0.5-dev.8
 on:
   push:
     branches: [dev]
@@ -24,19 +24,19 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: echo-combine-test-reports-v1.0.5-dev.7
+          name: echo-combine-test-reports-v1.0.5-dev.8
           path: |
             ext/build/test-results/test/**
             ext/build/reports/tests/test/**
           if-no-files-found: warn
       - name: Build debug extension
-        run: bash ./gradlew :app:assembleDebug --no-daemon -PextVersionName=v1.0.5-dev.7 -PextUpdateUrl=
+        run: bash ./gradlew :app:assembleDebug --no-daemon -PextVersionName=v1.0.5-dev.8 -PextUpdateUrl=
       - name: Package extension
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/echo_combine-v1.0.5-dev.7.eapk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/echo_combine-v1.0.5-dev.8.eapk
       - uses: actions/upload-artifact@v4
         with:
-          name: echo-combine-v1.0.5-dev.7
+          name: echo-combine-v1.0.5-dev.8
           path: dist/*.eapk
           if-no-files-found: error

@@ -82,6 +82,43 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun classicSearchesConcurrentlyAndPreservesConfiguredOrder() = runTest {
+        val audio = Provider(listOf(track(id = "preferred")))
+        val backup = Provider(listOf(track(id = "backup")))
+        val backupStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        audio.beforeSearch = { backupStarted.await() }
+        backup.beforeSearch = { backupStarted.complete(Unit) }
+        val config = settings(false).apply { putString("stream_extension_1", "backup") }
+        val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+        val loaded = kotlinx.coroutines.withTimeout(1000L) { combine.loadTrack(track(), false) }
+        assertEquals(listOf("preferred", "backup"), loaded.servers.map { it.id })
+    }
+
+    @Test
+    fun classicTenProvidersRespectConcurrencyLimitAndOrder() = runTest {
+        var active = 0
+        var peak = 0
+        val providers = (0..9).map { index ->
+            val id = if (index == 0) "audio" else "backup$index"
+            id to Provider(listOf(track(id = id))).apply {
+                beforeSearch = {
+                    active++
+                    peak = maxOf(peak, active)
+                    try { delay(100L) } finally { active-- }
+                }
+            }
+        }
+        val config = settings(false).apply {
+            for (index in 1..9) putString("stream_extension_$index", "backup$index")
+        }
+        val combine = combine(config, "metadata" to Provider(), *providers.toTypedArray())
+        val loaded = kotlinx.coroutines.withTimeout(2000L) { combine.loadTrack(track(), false) }
+        assertEquals(providers.map { it.first }, loaded.servers.map { it.id })
+        assertTrue(peak in 2..4)
+        assertEquals(0, active)
+    }
+
+    @Test
     fun providerTimeoutAllowsSequentialBackupButParentTimeoutDoesNot() = runTest {
         val audio = Provider(listOf(track())).apply {
             beforeSearch = { kotlinx.coroutines.withTimeout(10L) { delay(100L) } }
