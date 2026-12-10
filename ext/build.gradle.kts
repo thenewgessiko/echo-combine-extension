@@ -89,3 +89,7 @@ tasks {
 fun execute(vararg command: String): String = providers.exec {
     commandLine(*command)
 }.standardOutput.asText.get().trim()
+
+tasks.withType<Test>().configureEach {
+    systemProperty("kotlinx.coroutines.stacktrace.recovery", "false")
+}
