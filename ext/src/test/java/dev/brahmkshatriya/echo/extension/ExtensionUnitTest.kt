@@ -100,6 +100,29 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun searchCacheReloadsNativeTrackAndInvalidatesUnplayableMatch() = runTest {
+        val audio = Provider(listOf(track(id = "old")))
+        val combine = combine(settings(true), "metadata" to Provider(), "audio" to audio)
+        assertEquals("old", combine.loadTrack(track(), false).servers.first().id)
+        assertEquals("old", combine.loadTrack(track(), false).servers.first().id)
+        assertEquals(1, audio.searches)
+        assertEquals(2, audio.trackLoads)
+        audio.unplayableIds = setOf("old")
+        audio.results = listOf(track(id = "new"))
+        assertEquals("new", combine.loadTrack(track(), false).servers.first().id)
+        assertEquals(2, audio.searches)
+    }
+
+    @Test
+    fun unresolvedSearchIsNotCached() = runTest {
+        val audio = Provider()
+        val combine = combine(settings(true), "metadata" to Provider(), "audio" to audio)
+        assertTrue(combine.loadTrack(track(), false).servers.isEmpty())
+        audio.results = listOf(track(id = "new"))
+        assertEquals("new", combine.loadTrack(track(), false).servers.first().id)
+    }
+
+    @Test
     fun spotifyCooldownUsesPlaylistMetadataAndKeepsPriority() = runTest {
         val metadata = Provider().apply {
             loadFailure = java.io.IOException("Spotify authentication temporarily unavailable (cooldown)")
@@ -222,7 +245,7 @@ class ExtensionUnitTest {
         assertEquals(0, third.searches)
         assertEquals(0, audio.streamLoads)
         combine.loadTrack(track(), false)
-        assertEquals(2, audio.searches)
+        assertEquals(1, audio.searches)
     }
 
     @Test
@@ -264,7 +287,7 @@ class ExtensionUnitTest {
             val expected = if (priorityMode) listOf("audio") else providers.map { it.first }
             repeat(2) {
                 order.clear()
-                val loaded = combine.loadTrack(track(), false)
+                val loaded = combine.loadTrack(track(id = "order-$it"), false)
                 assertEquals(10, loaded.servers.size)
                 assertEquals(expected, loaded.servers.filterNot { it.id.startsWith("combine-deferred:") }.map { it.id })
                 assertEquals(expected.flatMap { listOf(it, "done:$it") }, order)
@@ -323,7 +346,7 @@ class ExtensionUnitTest {
                 "media" -> audio.mediaFailure = cancellation
             }
             try {
-                if (phase == "media") combine.loadStreamableMedia(stream, false) else combine.loadTrack(track(), false)
+                if (phase == "media") combine.loadStreamableMedia(stream, false) else combine.loadTrack(track(id = "cancel-$phase"), false)
                 fail("Cancellation swallowed during $phase")
             } catch (error: CancellationException) {
                 assertSame(cancellation, error)

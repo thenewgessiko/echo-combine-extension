@@ -75,6 +75,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     private var requestSequence = 0L
     private var peakRequests = 0
     private var sessionStarted = System.currentTimeMillis()
+    private data class SearchKey(val provider: MusicExtension, val metadataProvider: String?, val id: String,
+        val title: String, val artists: List<String>, val duration: String, val album: String?, val download: Boolean)
+    private data class SearchEntry(val candidate: Track, val created: Long)
+    private val searchCache = LinkedHashMap<SearchKey, SearchEntry>(128, 0.75f, true)
+    private val searchGates = Array(32) { Mutex() }
     private val metadataGate = Mutex()
     private var metadataCooldownUntil = 0L
 
@@ -160,7 +165,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.5-dev.4")
+            appendLine("Combine Diagnostic Report v1.0.5-dev.5")
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
             appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
             appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")
@@ -549,10 +554,57 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     override suspend fun loadFeed(track: Track): Feed<Shelf>? = getMetadataExtension().client<TrackClient>().loadFeed(track)
 
+    private suspend fun searchWithCache(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean,
+        diagnostics: MutableList<String>?): Track? {
+        val key = SearchKey(streamExt, settings.getString(KEY_METADATA_EXT), metaTrack.id, metaTrack.title,
+            metaTrack.artists.map { it.name }, metaTrack.duration.toString(), metaTrack.album?.title, isDownload)
+        val gate = searchGates[(key.hashCode() and Int.MAX_VALUE) % searchGates.size]
+        if (gate.isLocked) count("search cache gate waits")
+        return gate.withLock {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val entry = synchronized(searchCache) {
+                val found = searchCache[key]
+                if (found != null && System.nanoTime() - found.created >= 300_000_000_000L) {
+                    searchCache.remove(key)
+                    null
+                } else found
+            }
+            if (entry != null) {
+                val loaded = tryProvider { streamExt.client<TrackClient>().loadTrack(entry.candidate, isDownload) }
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (loaded != null && loaded.servers.isNotEmpty() && matches(loaded, metaTrack)) {
+                    count("search cache hits")
+                    trace("search CACHE_HIT provider=${streamExt.id}")
+                    return@withLock wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
+                }
+                synchronized(searchCache) { searchCache.remove(key) }
+                count("search cache invalidations")
+            }
+            count("search cache misses")
+            val result = findTrackInternal(metaTrack, streamExt, isDownload, diagnostics)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (result != null && result.servers.isNotEmpty() && matches(result, metaTrack)) {
+                // Store identity only: no streamables, extras, URLs or provider credentials.
+                val candidate = Track(result.id, result.title,
+                    artists = result.artists.map { Artist(it.id, it.name) }, duration = result.duration)
+                synchronized(searchCache) {
+                    searchCache[key] = SearchEntry(candidate, System.nanoTime())
+                    if (searchCache.size > 128) {
+                        val iterator = searchCache.entries.iterator()
+                        iterator.next()
+                        iterator.remove()
+                        count("search cache evictions")
+                    }
+                }
+            }
+            result
+        }
+    }
+
     private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null): Track? = observe("search ${streamExt.id}") {
         val started = System.nanoTime()
         try {
-            findTrackInternal(metaTrack, streamExt, isDownload, diagnostics).also {
+            searchWithCache(metaTrack, streamExt, isDownload, diagnostics).also {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 count("search ${streamExt.id} ${if (it == null) "unresolved" else "found"}")
                 trace("search RESULT provider=${streamExt.id} found=${it != null}")
