@@ -790,6 +790,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun matches(candidate: Track, wanted: Track): Boolean = matchRejection(candidate, wanted) == null
 
+    // Split explicit collaboration separators before normalization, never substrings.
+    private val collaborationSeparator = Regex("\\s+(?:feat\\.?|ft\\.?|with|x)\\s+|\\s*[&,]\\s*", RegexOption.IGNORE_CASE)
+
+    private fun collaborationParts(name: String): Set<String> =
+        collaborationSeparator.split(name).map { normalize(it) }.filter { it.isNotEmpty() }.toSet()
+
     private fun matchRejection(candidate: Track, wanted: Track): String? {
         val artists = wanted.artists.map { normalize(it.name) }.filter { it.isNotEmpty() }.toSet()
         var title = cleanTitle(candidate.title)
@@ -798,7 +804,15 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val candidateArtists = candidate.artists.map { normalize(it.name) }.toSet()
         val artistMatches = candidateArtists.any { it in artists } ||
             (candidate.artists.isEmpty() && fileArtist in artists)
-        if (artists.isNotEmpty() && !artistMatches) return "artist"
+        val wantedGroups = wanted.artists.map { collaborationParts(it.name) }
+        val candidateGroups = candidate.artists.map { collaborationParts(it.name) }
+        val wantedParts = wantedGroups.flatten().toSet()
+        val candidateParts = candidateGroups.flatten().toSet()
+        // Require a complete group to be covered, not just one fragment of a band name.
+        val collaborationMatches = wantedParts.isNotEmpty() && candidateParts.isNotEmpty() &&
+            (wantedGroups.any { it.size > 1 && candidateParts.containsAll(it) } ||
+                candidateGroups.any { it.size > 1 && wantedParts.containsAll(it) })
+        if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted)) return "artist"
         if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
         val wantedTitle = normalize(cleanTitle(wanted.title))
         if (wantedTitle.isEmpty() || normalize(title) != wantedTitle) return "title"

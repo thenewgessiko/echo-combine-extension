@@ -554,6 +554,28 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun combinedArtistCreditsMatchWithoutIsrcInBothModes() = runTest {
+        val wanted = track("Become a Legend", "Instrumental Core", "spotify-example").copy(
+            artists = listOf(Artist("ic", "Instrumental Core"), Artist("rsm", "Really Slow Motion")), duration = 220000L)
+        for (priority in listOf(true, false)) {
+            val wrong = track("Become a Legend", "Instrumental Core Tribute", "wrong")
+            val correct = track("Become a Legend", "Instrumental Core & Really Slow Motion", "95058602").copy(duration = 220000L)
+            val audio = Provider(listOf(wrong, correct))
+            val extension = combine(settings(priority), "metadata" to Provider(), "audio" to audio)
+            assertEquals("95058602", extension.loadTrack(wanted, false).servers.single().id)
+        }
+    }
+
+    @Test
+    fun matchingIsrcAllowsCreditDifferenceButNotDifferentVersion() = runTest {
+        val wanted = track("Become a Legend", "Instrumental Core").copy(isrc = "TCACD1575073", duration = 220000L)
+        val wrong = track("Become a Legend (Live)", "Other Credit", "wrong").copy(isrc = wanted.isrc)
+        val correct = track("Become a Legend", "Other Credit", "correct").copy(isrc = wanted.isrc, duration = 220000L)
+        val extension = combine(settings(false), "metadata" to Provider(), "audio" to Provider(listOf(wrong, correct)))
+        assertEquals("correct", extension.loadTrack(wanted, false).servers.single().id)
+    }
+
+    @Test
     fun featuredArtistAndPunctuationDifferencesAreAccepted() = runTest {
         val wanted = track("Don't Stop (feat. Guest)", "Main Artist")
         val candidate = track("Don’t Stop", "MAIN ARTIST", "correct")
