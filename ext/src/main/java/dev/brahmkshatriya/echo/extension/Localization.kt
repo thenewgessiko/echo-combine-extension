@@ -3,6 +3,10 @@ import java.util.Locale
 internal object Localization {
     private val languages = listOf("it", "fr", "es", "de", "pt", "ru", "pl", "tr", "ja", "zh", "ko", "ar")
     private val translations = mapOf(
+        "Classic Mode" to listOf("Modalità classica", "Mode classique", "Modo clásico", "Klassischer Modus", "Modo clássico", "Классический режим", "Tryb klasyczny", "Klasik mod", "クラシックモード", "经典模式", "클래식 모드", "الوضع الكلاسيكي"),
+        "Mode active" to listOf("Attiva", "Actif", "Activo", "Aktiv", "Ativo", "Активен", "Aktywny", "Etkin", "有効", "已启用", "활성", "نشط"),
+        "Mode inactive" to listOf("Disattivata", "Inactif", "Inactivo", "Inaktiv", "Inativo", "Неактивен", "Nieaktywny", "Devre dışı", "無効", "未启用", "비활성", "غير نشط"),
+        "Mode locked" to listOf("Bloccata: disattiva prima l’altra modalità", "Verrouillé : désactivez d’abord l’autre mode", "Bloqueado: desactiva primero el otro modo", "Gesperrt: zuerst anderen Modus deaktivieren", "Bloqueado: desative primeiro o outro modo", "Заблокирован: сначала отключите другой режим", "Zablokowany: najpierw wyłącz drugi tryb", "Kilitli: önce diğer modu kapatın", "ロック中：先に別のモードを無効にしてください", "已锁定：请先关闭另一模式", "잠김: 먼저 다른 모드를 끄세요", "مقفل: عطّل الوضع الآخر أولاً"),
         "None" to listOf("Nessuna", "Aucune", "Ninguna", "Keine", "Nenhuma", "Нет", "Brak", "Yok", "なし", "无", "없음", "لا شيء"),
         "Metadata Extension" to listOf("Estensione metadati", "Extension de métadonnées", "Extensión de metadatos", "Metadaten-Erweiterung", "Extensão de metadados", "Расширение метаданных", "Rozszerzenie metadanych", "Meta veri uzantısı", "メタデータ拡張機能", "元数据扩展", "메타데이터 확장", "إضافة البيانات الوصفية"),
         "Preferred Stream Extension" to listOf("Estensione audio preferita", "Extension audio préférée", "Extensión de audio preferida", "Bevorzugte Audio-Erweiterung", "Extensão de áudio preferida", "Предпочтительное аудиорасширение", "Preferowane rozszerzenie audio", "Tercih edilen ses uzantısı", "優先音声拡張機能", "首选音频扩展", "기본 오디오 확장", "إضافة الصوت المفضلة"),

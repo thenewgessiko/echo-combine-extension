@@ -119,6 +119,30 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun modeButtonsAreMutuallyExclusiveAndPreserveExistingPreference() = runTest {
+        for (initial in listOf(false, true)) {
+            val config = settings(initial)
+            val combine = combine(config, "metadata" to Provider(), "audio" to Provider())
+            suspend fun click(mode: String) {
+                combine.getSettingItems().filterIsInstance<dev.brahmkshatriya.echo.common.settings.SettingOnClick>()
+                    .single { it.key == "combine_mode_$mode" }.onClick()
+            }
+            val active = if (initial) "priority" else "classic"
+            val other = if (initial) "classic" else "priority"
+            click(other)
+            assertEquals(initial, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
+            click(active)
+            assertEquals(true, config.getBoolean("combine_mode_unselected"))
+            assertEquals(false, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
+            click(other)
+            assertEquals(!initial, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
+            assertEquals(false, config.getBoolean("combine_mode_unselected"))
+            click(active)
+            assertEquals(!initial, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
+        }
+    }
+
+    @Test
     fun providerTimeoutAllowsSequentialBackupButParentTimeoutDoesNot() = runTest {
         val audio = Provider(listOf(track())).apply {
             beforeSearch = { kotlinx.coroutines.withTimeout(10L) { delay(100L) } }
@@ -327,7 +351,24 @@ class ExtensionUnitTest {
                 val loaded = combine.loadTrack(track(id = "order-$it"), false)
                 assertEquals(10, loaded.servers.size)
                 assertEquals(expected, loaded.servers.filterNot { it.id.startsWith("combine-deferred:") }.map { it.id })
-                assertEquals(expected.flatMap { listOf(it, "done:$it") }, order)
+                if (priorityMode) {
+                    assertEquals(expected.flatMap { listOf(it, "done:$it") }, order)
+                } else {
+                    assertEquals(expected.toSet(), order.filterNot { it.startsWith("done:") }.toSet())
+                    assertEquals(expected.size * 2, order.size)
+                    val active = mutableSetOf<String>()
+                    var peak = 0
+                    order.forEach { event ->
+                        if (event.startsWith("done:")) assertTrue(active.remove(event.removePrefix("done:")))
+                        else {
+                            assertTrue(active.add(event))
+                            peak = maxOf(peak, active.size)
+                            assertTrue(active.size <= 4)
+                        }
+                    }
+                    assertTrue(active.isEmpty())
+                    assertEquals(4, peak)
+                }
             }
             if (priorityMode) {
                 providers.take(9).forEach { (_, provider) -> provider.results = emptyList() }
