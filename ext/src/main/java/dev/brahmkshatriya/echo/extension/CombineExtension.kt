@@ -27,6 +27,7 @@ import dev.brahmkshatriya.echo.common.models.Streamable
 import dev.brahmkshatriya.echo.common.models.Track
 import dev.brahmkshatriya.echo.common.providers.MusicExtensionsProvider
 import dev.brahmkshatriya.echo.common.settings.Setting
+import dev.brahmkshatriya.echo.common.settings.SettingCategory
 import dev.brahmkshatriya.echo.common.settings.SettingOnClick
 import dev.brahmkshatriya.echo.common.settings.SettingList
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
@@ -69,6 +70,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private lateinit var settings: Settings
     private val diagnosticEvents = ArrayDeque<String>()
+    private val significantErrors = ArrayDeque<String>()
     private val diagnosticCounts = linkedMapOf<String, Long>()
     private val diagnosticTracks = mutableSetOf<String>()
     private val activeRequests = linkedMapOf<Long, Pair<String, Long>>()
@@ -88,6 +90,28 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         synchronized(diagnosticEvents) { diagnosticCounts[key] = (diagnosticCounts[key] ?: 0L) + 1L }
     }
 
+    private fun errorCategory(e: Throwable): String {
+        val causes = generateSequence(e) { it.cause }.take(8).toList()
+        return when {
+            causes.any { it is kotlinx.coroutines.TimeoutCancellationException } -> "coroutine timeout"
+            causes.any { it is CancellationException } -> "cancellation"
+            causes.any { it.javaClass.simpleName == "SpotifyAuthenticationUnavailable" || it.message?.contains("Spotify authentication temporarily unavailable", true) == true || it.message?.contains("Failed to fetch valid Spotify secrets from site", true) == true } -> "authentication"
+            causes.any { it is java.net.SocketTimeoutException || it is java.util.concurrent.TimeoutException } -> "network timeout"
+            causes.any { it is java.io.IOException } -> "network or I/O"
+            else -> "unclassified"
+        }
+    }
+
+    private fun significantError(kind: String, id: Long, started: Long, e: Throwable) {
+        val category = errorCategory(e)
+        val types = generateSequence(e) { it.cause }.take(8).joinToString(" <- ") { it.javaClass.simpleName }
+        synchronized(diagnosticEvents) {
+            if (significantErrors.size >= 30) significantErrors.removeFirst()
+            significantErrors.addLast("${System.currentTimeMillis()} REQ-$id $kind category=$category types=$types elapsedMs=${(System.nanoTime() - started) / 1000000}")
+        }
+        count("errors classified $category")
+    }
+
     private suspend fun <T> observe(kind: String, block: suspend () -> T): T {
         if (settings.getBoolean(KEY_DIAGNOSTICS) != true) return block()
         val started = System.nanoTime()
@@ -103,11 +127,15 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             return block().also { count("$kind success"); trace("REQ-$id $kind SUCCESS") }
         } catch (e: CancellationException) {
             count("$kind cancelled")
-            if (e is kotlinx.coroutines.TimeoutCancellationException) count("$kind timeout")
+            if (e is kotlinx.coroutines.TimeoutCancellationException) {
+                count("$kind timeout")
+                significantError(kind, id, started, e)
+            }
             trace("REQ-$id $kind CANCELLED type=${e.javaClass.simpleName}")
             throw e
         } catch (e: Exception) {
             count("$kind errors")
+            significantError(kind, id, started, e)
             trace("REQ-$id $kind ERROR types=" + generateSequence(e as Throwable?) { it.cause }.take(5).joinToString(" <- ") { it.javaClass.simpleName })
             throw e
         } finally {
@@ -143,7 +171,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     it.javaClass.simpleName == "SpotifyAuthenticationUnavailable" ||
                         it.message?.contains("Spotify authentication temporarily unavailable", ignoreCase = true) == true ||
                         it.message?.contains("Failed to fetch valid Spotify secrets from site", ignoreCase = true) == true
-                }) throw e
+                }) {
+                    trace("metadata FAILURE provider=spotify track=${track.id} category=${errorCategory(e)} fallback=false")
+                    throw e
+                }
                 metadataCooldownUntil = System.nanoTime() + 15_000_000_000L
                 count("metadata spotify authentication failures")
                 trace("metadata AUTH_FAILURE provider=spotify cooldownMs=15000")
@@ -165,7 +196,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.5-dev.6")
+            appendLine("Combine Diagnostic Report v1.0.5-dev.7")
+            appendLine("Recent significant errors (${significantErrors.size}/30)")
+            significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
             appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
             appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")
@@ -195,6 +228,22 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         this.settings = settings
     }
 
+    private fun developerLabel(): String = when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+        "it" -> "Sviluppatore"
+        "fr" -> "Développeur"
+        "es" -> "Desarrollador"
+        "de" -> "Entwickler"
+        "pt" -> "Desenvolvedor"
+        "ru" -> "Разработчик"
+        "pl" -> "Deweloper"
+        "tr" -> "Geliştirici"
+        "ja" -> "開発者"
+        "zh" -> "开发者"
+        "ko" -> "개발자"
+        "ar" -> "المطور"
+        else -> "Developer"
+    }
+
     override suspend fun getSettingItems(): List<Setting> {
         val extensions = awaitExtensions()
         val extIds = extensions.map { it.id }
@@ -220,7 +269,6 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 Localization.text("Search providers in priority order and stop at the first valid match. Disable to search all configured providers."),
                 false
             ),
-            SettingSwitch(Localization.text("Diagnostic Mode (DEV)"), KEY_DIAGNOSTICS, Localization.text("Log provider searches, timing and source loads; include search details in errors"), false),
             SettingList(
                 Localization.text("Preferred Stream Extension"),
                 KEY_STREAM_EXT,
@@ -231,18 +279,21 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             )
         )
 
+        val developer = mutableListOf<Setting>(
+            SettingSwitch(Localization.text("Diagnostic Mode (DEV)"), KEY_DIAGNOSTICS, Localization.text("Log provider searches, timing and source loads; include search details in errors"), false)
+        )
         if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
             val report = freshDiagnosticReport()
             settings.putString("combine_diagnostic_report", report)
-            settingsList.add(3, SettingTextInput(
+            developer.add(SettingTextInput(
                 Localization.text("Diagnostic Report"),
                 "combine_diagnostic_report",
                 diagnosticActionStatus ?: Localization.text("Open, select all and copy diagnostic logs."),
                 report
             ))
-            settingsList.add(4, SettingOnClick(DiagnosticLabels.text("Copy diagnostic report"), "combine_copy_diagnostic_report",
+            developer.add(SettingOnClick(DiagnosticLabels.text("Copy diagnostic report"), "combine_copy_diagnostic_report",
                 DiagnosticLabels.text("Copy the latest complete report to the clipboard")) { runDiagnosticAction(false) })
-            settingsList.add(5, SettingOnClick(DiagnosticLabels.text("Export diagnostic report (.txt)"), "combine_export_diagnostic_report",
+            developer.add(SettingOnClick(DiagnosticLabels.text("Export diagnostic report (.txt)"), "combine_export_diagnostic_report",
                 DiagnosticLabels.text("Save the latest report in Downloads (Android 10+)")) { runDiagnosticAction(true) })
         }
 
@@ -268,6 +319,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             }
         }
 
+        settingsList.add(SettingCategory(developerLabel(), "combine_group_developer", developer))
         return settingsList
     }
 
@@ -504,11 +556,24 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val started = System.nanoTime()
         trace("sources START provider=${provider.id} nativeServers=${streams.size}")
         try {
-            val media = streams.sortedByDescending { it.quality }.map { stream ->
+            var firstFailure: Exception? = null
+            val media = streams.sortedByDescending { it.quality }.mapNotNull { stream ->
                 val native = unwrapStream(stream)
                 val sourceStarted = System.nanoTime()
                 trace("native START provider=${provider.id} quality=${native.quality} title=${native.title}")
-                val loaded = observe("native ${provider.id}") { client.loadStreamableMedia(native, isDownload) }
+                val loaded = try {
+                    observe("native ${provider.id}") { client.loadStreamableMedia(native, isDownload) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    generateSequence(e as Throwable?) { it.cause }.take(8)
+                        .filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (firstFailure == null) firstFailure = e
+                    count("native ${provider.id} isolated failures")
+                    trace("native ISOLATED provider=${provider.id} quality=${native.quality} category=${errorCategory(e)}")
+                    return@mapNotNull null
+                }
                 trace("native END provider=${provider.id} elapsedMs=${(System.nanoTime() - sourceStarted) / 1000000}")
                 if (loaded is Streamable.Media.Server && !loaded.merged) {
                     loaded.copy(sources = loaded.sources.mapIndexed { index, source ->
@@ -524,6 +589,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                         }
                     })
                 } else loaded
+            }
+            if (media.isEmpty() && firstFailure != null) throw firstFailure!!
+            if (firstFailure != null && media.isNotEmpty()) {
+                count("media ${provider.id} partial recovery")
+                trace("sources PARTIAL_RECOVERY provider=${provider.id} successfulServers=${media.size}")
             }
             if (media.size == 1) return media.single()
             val servers = media.map { it as? Streamable.Media.Server
