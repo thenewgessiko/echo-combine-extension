@@ -165,7 +165,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.5-dev.5")
+            appendLine("Combine Diagnostic Report v1.0.5-dev.6")
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
             appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
             appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")
@@ -540,7 +540,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     } ?: stream.copy(extras = stream.extras - STREAM_EXT_ID)
 
     private fun wrapStreams(loaded: Track, metadata: Track, extensionId: String, providerName: String): Track {
-        val matchData = Json.encodeToString(Track(metadata.id, metadata.title, artists = metadata.artists, duration = metadata.duration))
+        val matchData = Json.encodeToString(Track(metadata.id, metadata.title, artists = metadata.artists, duration = metadata.duration, isrc = metadata.isrc))
         return loaded.copy(streamables = loaded.streamables.map { stream ->
             stream.copy(
                 title = providerName + (stream.title?.takeIf { it.isNotBlank() }?.let { " ☆ $it" } ?: ""),
@@ -604,7 +604,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null): Track? = observe("search ${streamExt.id}") {
         val started = System.nanoTime()
         try {
-            searchWithCache(metaTrack, streamExt, isDownload, diagnostics).also {
+            kotlinx.coroutines.withTimeout(6000L) {
+                searchWithCache(metaTrack, streamExt, isDownload, diagnostics)
+            }.also {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 count("search ${streamExt.id} ${if (it == null) "unresolved" else "found"}")
                 trace("search RESULT provider=${streamExt.id} found=${it != null}")
@@ -663,15 +665,19 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             artistName
         ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val seenTracks = mutableSetOf<String>()
+        val seenAlbums = mutableSetOf<String>()
         for ((queryIndex, query) in queries.withIndex()) {
         note("Query ${queryIndex + 1}/${queries.size}: $query")
+        trace("search QUERY provider=${streamExt.id} index=${queryIndex + 1}/${queries.size}")
         val feed = diagnose("Search feed") { searchClient.loadSearchFeed(query) }
         if (feed == null) {
             note("Search feed unavailable")
             continue
         }
         note("Search feed received")
-        val tabs = (listOf(null) + feed.notSortTabs).distinct()
+        val tabs = (listOf(null) + feed.notSortTabs).distinct().filter {
+            it?.id?.uppercase(Locale.ROOT) !in setOf("PLAYLIST", "ARTIST", "EPISODE", "SHOW", "PODCAST")
+        }
         note("Search tabs: total=${tabs.size}, notSort=${feed.notSortTabs.size}, regular=${feed.tabs.size}")
         val albums = linkedMapOf<String, Album>()
 
@@ -712,7 +718,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 }
                 val candidates = media.filterIsInstance<Track>()
                 note("Page candidates: ${candidates.size}; matched: ${candidates.count { matches(it, metaTrack) }}")
-                for (candidate in candidates.filter { matches(it, metaTrack) }) {
+                for (candidate in candidates.filter { candidate ->
+                    val reason = matchRejection(candidate, metaTrack)
+                    if (reason != null) count("matching rejected $reason")
+                    reason == null
+                }.sortedByDescending { sameIsrc(it, metaTrack) }) {
                     if (!seenTracks.add(candidate.id)) continue
                     val loaded = tryProvider { trackClient.loadTrack(candidate, isDownload) }
                     note("Loaded ${candidate.title}: servers=${loaded?.servers?.size ?: 0}, streamables=${loaded?.streamables?.size ?: 0}")
@@ -732,13 +742,14 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             note("AlbumClient unavailable")
         } else {
             for (album in albums.values) {
+                if (!seenAlbums.add(album.id)) continue
                 note("Opening album: ${album.title.take(90)}")
-                val loadedAlbum = tryProvider { albumClient.loadAlbum(album) }
+                val loadedAlbum = diagnose("Load album") { albumClient.loadAlbum(album) }
                 if (loadedAlbum == null) {
                     note("Unable to load album")
                     continue
                 }
-                val trackFeed = tryProvider { albumClient.loadTracks(loadedAlbum) }
+                val trackFeed = diagnose("Load album tracks") { albumClient.loadTracks(loadedAlbum) }
                 if (trackFeed == null) {
                     note("Album tracks unavailable")
                     continue
@@ -751,7 +762,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     for (pageNumber in 0 until 3) {
                         val page = tryProvider { paged.loadPage(cursor) } ?: break
                         note("Album ${album.title.take(40)} page ${pageNumber + 1}: tracks=${page.data.size}, matched=${page.data.count { matches(it, metaTrack) }}")
-                        for (candidate in page.data.filter { matches(it, metaTrack) }) {
+                        for (candidate in page.data.filter { matches(it, metaTrack) }.sortedByDescending { sameIsrc(it, metaTrack) }) {
                             if (!seenTracks.add(candidate.id)) continue
                             val loaded = tryProvider { trackClient.loadTrack(candidate, isDownload) }
                             note("Album track ${candidate.title}: servers=${loaded?.servers?.size ?: 0}, streamables=${loaded?.streamables?.size ?: 0}")
@@ -771,17 +782,32 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         null
     }
 
-    private fun matches(candidate: Track, wanted: Track): Boolean {
-        val artist = normalize(wanted.artists.firstOrNull()?.name.orEmpty())
+    private fun sameIsrc(candidate: Track, wanted: Track): Boolean {
+        fun code(value: String?) = value.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT)
+        val expected = code(wanted.isrc)
+        return expected.matches(Regex("[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")) && expected == code(candidate.isrc)
+    }
+
+    private fun matches(candidate: Track, wanted: Track): Boolean = matchRejection(candidate, wanted) == null
+
+    private fun matchRejection(candidate: Track, wanted: Track): String? {
+        val artists = wanted.artists.map { normalize(it.name) }.filter { it.isNotEmpty() }.toSet()
         var title = cleanTitle(candidate.title)
         val isFile = AUDIO_EXTENSION.containsMatchIn(candidate.title)
         val fileArtist = if (isFile) normalize(title.substringAfterLast(" - ", "")) else ""
-        val artistMatches = candidate.artists.any { normalize(it.name) == artist } ||
-            (candidate.artists.isEmpty() && fileArtist == artist)
-        if (artist.isNotEmpty() && !artistMatches) return false
-        if (isFile && fileArtist == artist && artist.isNotEmpty()) title = title.substringBeforeLast(" - ")
+        val candidateArtists = candidate.artists.map { normalize(it.name) }.toSet()
+        val artistMatches = candidateArtists.any { it in artists } ||
+            (candidate.artists.isEmpty() && fileArtist in artists)
+        if (artists.isNotEmpty() && !artistMatches) return "artist"
+        if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
         val wantedTitle = normalize(cleanTitle(wanted.title))
-        return wantedTitle.isNotEmpty() && normalize(title) == wantedTitle
+        if (wantedTitle.isEmpty() || normalize(title) != wantedTitle) return "title"
+        val expected = wanted.duration
+        val actual = candidate.duration
+        if (expected != null && actual != null && expected > 0 && actual > 0 && !sameIsrc(candidate, wanted)) {
+            if (kotlin.math.abs(expected - actual) > maxOf(15000L, expected / 10)) return "duration"
+        }
+        return null
     }
 
     private fun cleanTitle(title: String): String = title
