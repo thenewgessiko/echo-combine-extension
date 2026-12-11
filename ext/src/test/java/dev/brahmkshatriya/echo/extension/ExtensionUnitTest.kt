@@ -27,6 +27,7 @@ class ExtensionUnitTest {
         var searches = 0
         var lastQuery: String? = null
         var loadFailure: Exception? = null
+        var trackLoads = 0
         var searchFailure: Exception? = null
         var mediaFailure: Exception? = null
         var searchFeed: Feed<Shelf>? = null
@@ -46,6 +47,7 @@ class ExtensionUnitTest {
         }
 
         override suspend fun loadTrack(track: Track, isDownload: Boolean): Track {
+            trackLoads++
             download = isDownload
             loadFailure?.let { throw it }
             if (track.id in unplayableIds) return track.copy(streamables = emptyList())
@@ -77,6 +79,136 @@ class ExtensionUnitTest {
         putString(CombineExtension.KEY_METADATA_EXT, "metadata")
         putString(CombineExtension.KEY_STREAM_EXT, "audio")
         putBoolean(CombineExtension.KEY_FIRST_AVAILABLE, firstAvailable)
+    }
+
+    @Test
+    fun classicSearchesConcurrentlyAndPreservesConfiguredOrder() = runTest {
+        val audio = Provider(listOf(track(id = "preferred")))
+        val backup = Provider(listOf(track(id = "backup")))
+        val backupStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        audio.beforeSearch = { backupStarted.await() }
+        backup.beforeSearch = { backupStarted.complete(Unit) }
+        val config = settings(false).apply { putString("stream_extension_1", "backup") }
+        val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+        val loaded = kotlinx.coroutines.withTimeout(1000L) { combine.loadTrack(track(), false) }
+        assertEquals(listOf("preferred", "backup"), loaded.servers.map { it.id })
+    }
+
+    @Test
+    fun classicTenProvidersRespectConcurrencyLimitAndOrder() = runTest {
+        var active = 0
+        var peak = 0
+        val providers = (0..9).map { index ->
+            val id = if (index == 0) "audio" else "backup$index"
+            id to Provider(listOf(track(id = id))).apply {
+                beforeSearch = {
+                    active++
+                    peak = maxOf(peak, active)
+                    try { delay(100L) } finally { active-- }
+                }
+            }
+        }
+        val config = settings(false).apply {
+            for (index in 1..9) putString("stream_extension_$index", "backup$index")
+        }
+        val combine = combine(config, "metadata" to Provider(), *providers.toTypedArray())
+        val loaded = kotlinx.coroutines.withTimeout(2000L) { combine.loadTrack(track(), false) }
+        assertEquals(providers.map { it.first }, loaded.servers.map { it.id })
+        assertTrue(peak in 2..4)
+        assertEquals(0, active)
+    }
+
+    @Test
+    fun prioritySwitchPreservesExistingPreference() = runTest {
+        for (initial in listOf(false, true)) {
+            val config = settings(initial)
+            val combine = combine(config, "metadata" to Provider(), "audio" to Provider())
+            val mode = combine.getSettingItems()
+                .filterIsInstance<dev.brahmkshatriya.echo.common.settings.SettingSwitch>()
+                .single { it.key == CombineExtension.KEY_FIRST_AVAILABLE }
+            assertFalse(mode.defaultValue)
+            assertEquals(initial, config.getBoolean(CombineExtension.KEY_FIRST_AVAILABLE))
+        }
+    }
+
+    @Test
+    fun providerTimeoutAllowsSequentialBackupButParentTimeoutDoesNot() = runTest {
+        val audio = Provider(listOf(track())).apply {
+            beforeSearch = { kotlinx.coroutines.withTimeout(10L) { delay(100L) } }
+        }
+        val backup = Provider(listOf(track(id = "backup")))
+        val config = settings(true).apply { putString("stream_extension_1", "backup") }
+        val combine = combine(config, "metadata" to Provider(), "audio" to audio, "backup" to backup)
+        assertEquals("backup", combine.loadTrack(track(), false).servers.first().id)
+        assertEquals(1, backup.searches)
+        audio.beforeSearch = { delay(100L) }
+        try {
+            kotlinx.coroutines.withTimeout(10L) { combine.loadTrack(track(), false) }
+            fail("Expected parent timeout")
+        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {}
+        assertEquals(1, backup.searches)
+    }
+
+    @Test
+    fun searchCacheReloadsNativeTrackAndInvalidatesUnplayableMatch() = runTest {
+        val audio = Provider(listOf(track(id = "old")))
+        val combine = combine(settings(true), "metadata" to Provider(), "audio" to audio)
+        assertEquals("old", combine.loadTrack(track(), false).servers.first().id)
+        assertEquals("old", combine.loadTrack(track(), false).servers.first().id)
+        assertEquals(1, audio.searches)
+        assertEquals(2, audio.trackLoads)
+        audio.unplayableIds = setOf("old")
+        audio.results = listOf(track(id = "new"))
+        assertEquals("new", combine.loadTrack(track(), false).servers.first().id)
+        assertEquals(2, audio.searches)
+    }
+
+    @Test
+    fun unresolvedSearchIsNotCached() = runTest {
+        val audio = Provider()
+        val combine = combine(settings(true), "metadata" to Provider(), "audio" to audio)
+        assertTrue(combine.loadTrack(track(), false).servers.isEmpty())
+        audio.results = listOf(track(id = "new"))
+        assertEquals("new", combine.loadTrack(track(), false).servers.first().id)
+    }
+
+    @Test
+    fun spotifyCooldownUsesPlaylistMetadataAndKeepsPriority() = runTest {
+        val metadata = Provider().apply {
+            loadFailure = java.io.IOException("Spotify authentication temporarily unavailable (cooldown)")
+        }
+        val audio = Provider(listOf(track(id = "audio-track")))
+        val backup = Provider(listOf(track(id = "backup-track")))
+        val config = settings(true).apply {
+            putString(CombineExtension.KEY_METADATA_EXT, "spotify")
+            putString("stream_extension_1", "backup")
+        }
+        val combine = combine(config, "spotify" to metadata, "audio" to audio, "backup" to backup)
+        repeat(30) { index ->
+            val wanted = track(id = "spotify:track:$index")
+            val loaded = combine.loadTrack(wanted, false)
+            assertEquals(wanted.id, loaded.id)
+            assertEquals(listOf("audio", "backup"), loaded.servers.map { it.extras["stream_ext_id"] })
+        }
+        assertEquals(1, metadata.trackLoads)
+        assertEquals(30, audio.searches)
+        assertEquals(0, backup.searches)
+    }
+
+    @Test
+    fun spotifyUnrelatedErrorsAndCancellationAreNotMasked() = runTest {
+        val metadata = Provider()
+        val audio = Provider(listOf(track()))
+        val config = settings(true).apply { putString(CombineExtension.KEY_METADATA_EXT, "spotify") }
+        val combine = combine(config, "spotify" to metadata, "audio" to audio)
+        for (error in listOf(IllegalStateException("unrelated"), CancellationException("cancelled"))) {
+            metadata.loadFailure = error
+            try {
+                combine.loadTrack(track(), false)
+                fail("Expected original failure")
+            } catch (actual: Exception) { assertSame(error, actual) }
+        }
+        assertEquals(0, audio.searches)
     }
 
     @Test
@@ -163,7 +295,7 @@ class ExtensionUnitTest {
         assertEquals(0, third.searches)
         assertEquals(0, audio.streamLoads)
         combine.loadTrack(track(), false)
-        assertEquals(2, audio.searches)
+        assertEquals(1, audio.searches)
     }
 
     @Test
@@ -205,10 +337,27 @@ class ExtensionUnitTest {
             val expected = if (priorityMode) listOf("audio") else providers.map { it.first }
             repeat(2) {
                 order.clear()
-                val loaded = combine.loadTrack(track(), false)
+                val loaded = combine.loadTrack(track(id = "order-$it"), false)
                 assertEquals(10, loaded.servers.size)
                 assertEquals(expected, loaded.servers.filterNot { it.id.startsWith("combine-deferred:") }.map { it.id })
-                assertEquals(expected.flatMap { listOf(it, "done:$it") }, order)
+                if (priorityMode) {
+                    assertEquals(expected.flatMap { listOf(it, "done:$it") }, order)
+                } else {
+                    assertEquals(expected.toSet(), order.filterNot { it.startsWith("done:") }.toSet())
+                    assertEquals(expected.size * 2, order.size)
+                    val active = mutableSetOf<String>()
+                    var peak = 0
+                    order.forEach { event ->
+                        if (event.startsWith("done:")) assertTrue(active.remove(event.removePrefix("done:")))
+                        else {
+                            assertTrue(active.add(event))
+                            peak = maxOf(peak, active.size)
+                            assertTrue(active.size <= 4)
+                        }
+                    }
+                    assertTrue(active.isEmpty())
+                    assertEquals(4, peak)
+                }
             }
             if (priorityMode) {
                 providers.take(9).forEach { (_, provider) -> provider.results = emptyList() }
@@ -264,7 +413,7 @@ class ExtensionUnitTest {
                 "media" -> audio.mediaFailure = cancellation
             }
             try {
-                if (phase == "media") combine.loadStreamableMedia(stream, false) else combine.loadTrack(track(), false)
+                if (phase == "media") combine.loadStreamableMedia(stream, false) else combine.loadTrack(track(id = "cancel-$phase"), false)
                 fail("Cancellation swallowed during $phase")
             } catch (error: CancellationException) {
                 assertSame(cancellation, error)
@@ -469,6 +618,28 @@ class ExtensionUnitTest {
             val combine = combine(settings(), "metadata" to Provider(), "audio" to Provider(candidates))
             assertEquals(wanted.title, "correct", combine.loadTrack(wanted, false).servers.single().id)
         }
+    }
+
+    @Test
+    fun combinedArtistCreditsMatchWithoutIsrcInBothModes() = runTest {
+        val wanted = track("Become a Legend", "Instrumental Core", "spotify-example").copy(
+            artists = listOf(Artist("ic", "Instrumental Core"), Artist("rsm", "Really Slow Motion")), duration = 220000L)
+        for (priority in listOf(true, false)) {
+            val wrong = track("Become a Legend", "Instrumental Core Tribute", "wrong")
+            val correct = track("Become a Legend", "Instrumental Core & Really Slow Motion", "95058602").copy(duration = 220000L)
+            val audio = Provider(listOf(wrong, correct))
+            val extension = combine(settings(priority), "metadata" to Provider(), "audio" to audio)
+            assertEquals("95058602", extension.loadTrack(wanted, false).servers.single().id)
+        }
+    }
+
+    @Test
+    fun matchingIsrcAllowsCreditDifferenceButNotDifferentVersion() = runTest {
+        val wanted = track("Become a Legend", "Instrumental Core").copy(isrc = "TCACD1575073", duration = 220000L)
+        val wrong = track("Become a Legend (Live)", "Other Credit", "wrong").copy(isrc = wanted.isrc)
+        val correct = track("Become a Legend", "Other Credit", "correct").copy(isrc = wanted.isrc, duration = 220000L)
+        val extension = combine(settings(false), "metadata" to Provider(), "audio" to Provider(listOf(wrong, correct)))
+        assertEquals("correct", extension.loadTrack(wanted, false).servers.single().id)
     }
 
     @Test

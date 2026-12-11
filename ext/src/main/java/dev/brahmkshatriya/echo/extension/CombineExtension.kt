@@ -27,11 +27,22 @@ import dev.brahmkshatriya.echo.common.models.Streamable
 import dev.brahmkshatriya.echo.common.models.Track
 import dev.brahmkshatriya.echo.common.providers.MusicExtensionsProvider
 import dev.brahmkshatriya.echo.common.settings.Setting
+import dev.brahmkshatriya.echo.common.settings.SettingCategory
+import dev.brahmkshatriya.echo.common.settings.SettingOnClick
 import dev.brahmkshatriya.echo.common.settings.SettingList
 import dev.brahmkshatriya.echo.common.settings.SettingSwitch
 import dev.brahmkshatriya.echo.common.settings.SettingTextInput
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.encodeToString
@@ -39,7 +50,7 @@ import kotlinx.serialization.json.Json
 import java.text.Normalizer
 import java.util.Locale
 
-class CombineExtension : ExtensionClient, MusicExtensionsProvider,
+open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     HomeFeedClient, SearchFeedClient, TrackClient,
     AlbumClient, ArtistClient, PlaylistClient, PlaylistEditClient,
     SaveClient, LikeClient, ShareClient, FollowClient, HideClient, RadioClient,
@@ -64,9 +75,178 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private lateinit var settings: Settings
     private val diagnosticEvents = ArrayDeque<String>()
+    private val significantErrors = ArrayDeque<String>()
+    private val diagnosticCounts = linkedMapOf<String, Long>()
+    private val diagnosticTracks = mutableSetOf<String>()
+    private val activeRequests = linkedMapOf<Long, Pair<String, Long>>()
+    private var requestSequence = 0L
+    private var peakRequests = 0
+    private var sessionStarted = System.currentTimeMillis()
+    private data class SearchKey(val provider: MusicExtension, val metadataProvider: String?, val id: String,
+        val title: String, val artists: List<String>, val duration: String, val album: String?, val download: Boolean)
+    private data class SearchEntry(val candidate: Track, val created: Long)
+    private val searchCache = LinkedHashMap<SearchKey, SearchEntry>(128, 0.75f, true)
+    private val searchGates = Array(32) { Mutex() }
+    private val metadataGate = Mutex()
+    private var metadataCooldownUntil = 0L
+
+    private fun count(key: String) {
+        if (settings.getBoolean(KEY_DIAGNOSTICS) != true) return
+        synchronized(diagnosticEvents) { diagnosticCounts[key] = (diagnosticCounts[key] ?: 0L) + 1L }
+    }
+
+    private fun errorCategory(e: Throwable): String {
+        val causes = generateSequence(e) { it.cause }.take(8).toList()
+        return when {
+            causes.any { it is kotlinx.coroutines.TimeoutCancellationException } -> "coroutine timeout"
+            causes.any { it is CancellationException } -> "cancellation"
+            causes.any { it.javaClass.simpleName == "SpotifyAuthenticationUnavailable" || it.message?.contains("Spotify authentication temporarily unavailable", true) == true || it.message?.contains("Failed to fetch valid Spotify secrets from site", true) == true } -> "authentication"
+            causes.any { it is java.net.SocketTimeoutException || it is java.util.concurrent.TimeoutException } -> "network timeout"
+            causes.any { it is java.io.IOException } -> "network or I/O"
+            else -> "unclassified"
+        }
+    }
+
+    private fun significantError(kind: String, id: Long, started: Long, e: Throwable) {
+        val category = errorCategory(e)
+        val types = generateSequence(e) { it.cause }.take(8).joinToString(" <- ") { it.javaClass.simpleName }
+        synchronized(diagnosticEvents) {
+            if (significantErrors.size >= 30) significantErrors.removeFirst()
+            significantErrors.addLast("${System.currentTimeMillis()} REQ-$id $kind category=$category types=$types elapsedMs=${(System.nanoTime() - started) / 1000000}")
+        }
+        count("errors classified $category")
+    }
+
+    private suspend fun <T> observe(kind: String, block: suspend () -> T): T {
+        if (settings.getBoolean(KEY_DIAGNOSTICS) != true) return block()
+        val started = System.nanoTime()
+        val id = synchronized(diagnosticEvents) {
+            (++requestSequence).also {
+                activeRequests[it] = kind to started
+                peakRequests = maxOf(peakRequests, activeRequests.size)
+            }
+        }
+        count("$kind requests")
+        trace("REQ-$id $kind START")
+        try {
+            return block().also { count("$kind success"); trace("REQ-$id $kind SUCCESS") }
+        } catch (e: CancellationException) {
+            count("$kind cancelled")
+            if (e is kotlinx.coroutines.TimeoutCancellationException) {
+                count("$kind timeout")
+                significantError(kind, id, started, e)
+            }
+            trace("REQ-$id $kind CANCELLED type=${e.javaClass.simpleName}")
+            throw e
+        } catch (e: Exception) {
+            count("$kind errors")
+            significantError(kind, id, started, e)
+            trace("REQ-$id $kind ERROR types=" + generateSequence(e as Throwable?) { it.cause }.take(5).joinToString(" <- ") { it.javaClass.simpleName })
+            throw e
+        } finally {
+            synchronized(diagnosticEvents) { activeRequests.remove(id) }
+            trace("REQ-$id $kind END elapsedMs=${(System.nanoTime() - started) / 1000000}")
+        }
+    }
+
+    private suspend fun loadMetadataGuarded(provider: String, client: TrackClient, track: Track, isDownload: Boolean): Track {
+        // Only Spotify's known temporary authentication failures are eligible.
+        if (!provider.equals("spotify", ignoreCase = true)) return client.loadTrack(track, isDownload)
+        return metadataGate.withLock {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val remaining = metadataCooldownUntil - System.nanoTime()
+            if (metadataCooldownUntil != 0L && remaining > 0) {
+                count("metadata spotify cooldown blocked")
+                return@withLock metadataFallback(track, java.io.IOException("Spotify authentication temporarily unavailable (cooldown)"))
+            }
+            try {
+                val loaded = observe("metadata spotify remote") { client.loadTrack(track, isDownload) }
+                if (metadataCooldownUntil != 0L) {
+                    count("metadata spotify recovered")
+                    trace("metadata RECOVERED provider=spotify")
+                }
+                metadataCooldownUntil = 0L
+                loaded
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val causes = generateSequence(e as Throwable?) { it.cause }.take(8).toList()
+                causes.filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
+                if (causes.none {
+                    it.javaClass.simpleName == "SpotifyAuthenticationUnavailable" ||
+                        it.message?.contains("Spotify authentication temporarily unavailable", ignoreCase = true) == true ||
+                        it.message?.contains("Failed to fetch valid Spotify secrets from site", ignoreCase = true) == true
+                }) {
+                    trace("metadata FAILURE provider=spotify track=${track.id} category=${errorCategory(e)} fallback=false")
+                    throw e
+                }
+                metadataCooldownUntil = System.nanoTime() + 15_000_000_000L
+                count("metadata spotify authentication failures")
+                trace("metadata AUTH_FAILURE provider=spotify cooldownMs=15000")
+                metadataFallback(track, e)
+            }
+        }
+    }
+
+    private fun metadataFallback(track: Track, error: Exception): Track {
+        if (track.id.isBlank() || track.title.isBlank() || track.artists.none { it.name.isNotBlank() }) {
+            count("metadata spotify fallback rejected")
+            trace("metadata FALLBACK_REJECTED provider=spotify insufficient metadata")
+            throw error
+        }
+        count("metadata spotify fallback used")
+        trace("metadata FALLBACK provider=spotify track=${track.id}")
+        return track.copy(streamables = emptyList())
+    }
+
+    private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
+        buildString {
+            appendLine("Combine Diagnostic Report v1.0.5")
+            appendLine("Recent significant errors (${significantErrors.size}/30)")
+            significantErrors.forEach { appendLine(it) }
+            appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
+            appendLine("Unique tracks loaded: ${diagnosticTracks.size}")
+            appendLine("Active requests: ${activeRequests.size}; peak: $peakRequests")
+            diagnosticCounts.forEach { (key, value) -> appendLine("$key: $value") }
+            activeRequests.forEach { (id, value) -> appendLine("REQ-$id ${value.first} activeMs=${(System.nanoTime() - value.second) / 1000000}") }
+            appendLine("Recent events (${diagnosticEvents.size}/200)")
+            append(diagnosticEvents.joinToString("\n"))
+        }
+    }
+    @Volatile private var diagnosticActionStatus: String? = null
+    protected open suspend fun copyDiagnosticReport(report: String): Boolean = false
+    protected open suspend fun exportDiagnosticReport(report: String): String? = null
+
+    private suspend fun runDiagnosticAction(export: Boolean) {
+        if (settings.getBoolean(KEY_DIAGNOSTICS) != true) return
+        val report = freshDiagnosticReport()
+        diagnosticActionStatus = if (export) {
+            exportDiagnosticReport(report)?.let { DiagnosticLabels.text("Diagnostic report saved:") + " " + it }
+                ?: DiagnosticLabels.text("Export unavailable. Use copy or the report text field.")
+        } else {
+            if (copyDiagnosticReport(report)) DiagnosticLabels.text("Diagnostic report copied.")
+            else DiagnosticLabels.text("Copy unavailable. Use the report text field.")
+        }
+    }
 
     override fun setSettings(settings: Settings) {
         this.settings = settings
+    }
+
+    private fun developerLabel(): String = when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+        "it" -> "Sviluppatore"
+        "fr" -> "Développeur"
+        "es" -> "Desarrollador"
+        "de" -> "Entwickler"
+        "pt" -> "Desenvolvedor"
+        "ru" -> "Разработчик"
+        "pl" -> "Deweloper"
+        "tr" -> "Geliştirici"
+        "ja" -> "開発者"
+        "zh" -> "开发者"
+        "ko" -> "개발자"
+        "ar" -> "المطور"
+        else -> "Developer"
     }
 
     override suspend fun getSettingItems(): List<Setting> {
@@ -94,7 +274,6 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 Localization.text("Search providers in priority order and stop at the first valid match. Disable to search all configured providers."),
                 false
             ),
-            SettingSwitch(Localization.text("Diagnostic Mode (DEV)"), KEY_DIAGNOSTICS, Localization.text("Log provider searches, timing and source loads; include search details in errors"), false),
             SettingList(
                 Localization.text("Preferred Stream Extension"),
                 KEY_STREAM_EXT,
@@ -105,17 +284,22 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             )
         )
 
+        val developer = mutableListOf<Setting>(
+            SettingSwitch(Localization.text("Diagnostic Mode (DEV)"), KEY_DIAGNOSTICS, Localization.text("Log provider searches, timing and source loads; include search details in errors"), false)
+        )
         if (settings.getBoolean(KEY_DIAGNOSTICS) == true) {
-            val report = synchronized(diagnosticEvents) {
-                diagnosticEvents.joinToString("\n").ifBlank { Localization.text("No events yet. Play a track and reopen settings.") }
-            }
+            val report = freshDiagnosticReport()
             settings.putString("combine_diagnostic_report", report)
-            settingsList.add(3, SettingTextInput(
+            developer.add(SettingTextInput(
                 Localization.text("Diagnostic Report"),
                 "combine_diagnostic_report",
-                Localization.text("Open, select all and copy diagnostic logs."),
+                diagnosticActionStatus ?: Localization.text("Open, select all and copy diagnostic logs."),
                 report
             ))
+            developer.add(SettingOnClick(DiagnosticLabels.text("Copy diagnostic report"), "combine_copy_diagnostic_report",
+                DiagnosticLabels.text("Copy the latest complete report to the clipboard")) { runDiagnosticAction(false) })
+            developer.add(SettingOnClick(DiagnosticLabels.text("Export diagnostic report (.txt)"), "combine_export_diagnostic_report",
+                DiagnosticLabels.text("Save the latest report in Downloads (Android 10+)")) { runDiagnosticAction(true) })
         }
 
         var lastKey = KEY_STREAM_EXT
@@ -140,6 +324,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             }
         }
 
+        settingsList.add(SettingCategory(developerLabel(), "combine_group_developer", developer))
         return settingsList
     }
 
@@ -235,18 +420,24 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             val event = "${System.currentTimeMillis()} $message"
             synchronized(diagnosticEvents) {
                 diagnosticEvents.addLast(event)
-                while (diagnosticEvents.size > 40) diagnosticEvents.removeFirst()
+                while (diagnosticEvents.size > 200) diagnosticEvents.removeFirst()
             }
             println("CombineDEV $event")
         }
     }
 
-    override suspend fun loadTrack(track: Track, isDownload: Boolean): Track {
+    override suspend fun loadTrack(track: Track, isDownload: Boolean): Track = observe("track") {
+        loadTrackInternal(track, isDownload).also {
+            if (settings.getBoolean(KEY_DIAGNOSTICS) == true) synchronized(diagnosticEvents) { diagnosticTracks.add(track.id) }
+        }
+    }
+
+    private suspend fun loadTrackInternal(track: Track, isDownload: Boolean): Track {
         val metaExt = getMetadataExtension()
         val metaClient = metaExt.client<TrackClient>()
         val metaStarted = System.nanoTime()
         trace("metadata START track=${track.id}")
-        val metaTrack = metaClient.loadTrack(track, isDownload)
+        val metaTrack = observe("metadata ${metaExt.id}") { loadMetadataGuarded(metaExt.id, metaClient, track, isDownload) }
         trace("metadata END elapsedMs=${(System.nanoTime() - metaStarted) / 1000000}")
 
         val streamExts = getStreamExtensions()
@@ -258,10 +449,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val allStreamables = if (isFirstAvailable) {
             selectFirstFound(metaTrack, streamExts, isDownload, diagnostics)
         } else {
-            streamExts.flatMap { ext ->
-                findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)
-                    ?.streamables.orEmpty().sortedByDescending { it.quality }
-            }
+            searchClassic(metaTrack, streamExts, isDownload, diagnostics)
         }.let { streams ->
             // Echo sorts by quality: compact ranks preserve provider priority without overflow.
             streams.mapIndexed { index, stream -> stream.copy(quality = streams.size - index) }
@@ -275,6 +463,26 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         }
         if (allStreamables.isEmpty() && diagnostics != null) throw IllegalStateException("Combine diagnostics:\n" + diagnostics.joinToString("\n").take(4000))
         return metaTrack.copy(streamables = allStreamables)
+    }
+
+    // Shared across Classic track loads, not used by Priority Mode.
+    private val classicSearchSlots = Semaphore(4)
+
+    private suspend fun searchClassic(
+        metaTrack: Track, exts: List<MusicExtension>, isDownload: Boolean,
+        diagnostics: MutableList<String>?
+    ): List<Streamable> = coroutineScope {
+        trace("classic START providers=${exts.size} concurrency=4")
+        val results = exts.map { ext ->
+            async {
+                classicSearchSlots.withPermit {
+                    findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)
+                        ?.streamables.orEmpty().sortedByDescending { it.quality }
+                }
+            }
+        }.awaitAll().flatten()
+        trace("classic END providers=${exts.size} streams=${results.size}")
+        results
     }
 
     private suspend fun selectFirstFound(
@@ -304,7 +512,11 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return emptyList()
     }
 
-    override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media {
+    override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media = observe("media ${streamable.extras[STREAM_EXT_ID]}") {
+        loadMediaInternal(streamable, isDownload)
+    }
+
+    private suspend fun loadMediaInternal(streamable: Streamable, isDownload: Boolean): Streamable.Media {
         val extensions = getStreamExtensions()
         val index = extensions.indexOfFirst { it.id == streamable.extras[STREAM_EXT_ID] }
         require(index >= 0) { "Stream has no configured audio provider. Reload the track and check Combine settings." }
@@ -366,11 +578,24 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val started = System.nanoTime()
         trace("sources START provider=${provider.id} nativeServers=${streams.size}")
         try {
-            val media = streams.sortedByDescending { it.quality }.map { stream ->
+            var firstFailure: Exception? = null
+            val media = streams.sortedByDescending { it.quality }.mapNotNull { stream ->
                 val native = unwrapStream(stream)
                 val sourceStarted = System.nanoTime()
                 trace("native START provider=${provider.id} quality=${native.quality} title=${native.title}")
-                val loaded = client.loadStreamableMedia(native, isDownload)
+                val loaded = try {
+                    observe("native ${provider.id}") { client.loadStreamableMedia(native, isDownload) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    generateSequence(e as Throwable?) { it.cause }.take(8)
+                        .filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (firstFailure == null) firstFailure = e
+                    count("native ${provider.id} isolated failures")
+                    trace("native ISOLATED provider=${provider.id} quality=${native.quality} category=${errorCategory(e)}")
+                    return@mapNotNull null
+                }
                 trace("native END provider=${provider.id} elapsedMs=${(System.nanoTime() - sourceStarted) / 1000000}")
                 if (loaded is Streamable.Media.Server && !loaded.merged) {
                     loaded.copy(sources = loaded.sources.mapIndexed { index, source ->
@@ -387,6 +612,11 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     })
                 } else loaded
             }
+            if (media.isEmpty() && firstFailure != null) throw firstFailure!!
+            if (firstFailure != null && media.isNotEmpty()) {
+                count("media ${provider.id} partial recovery")
+                trace("sources PARTIAL_RECOVERY provider=${provider.id} successfulServers=${media.size}")
+            }
             if (media.size == 1) return media.single()
             val servers = media.map { it as? Streamable.Media.Server
                 ?: error("Combine: '${provider.name}' returned a non-audio server") }
@@ -402,7 +632,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     } ?: stream.copy(extras = stream.extras - STREAM_EXT_ID)
 
     private fun wrapStreams(loaded: Track, metadata: Track, extensionId: String, providerName: String): Track {
-        val matchData = Json.encodeToString(Track(metadata.id, metadata.title, artists = metadata.artists, duration = metadata.duration))
+        val matchData = Json.encodeToString(Track(metadata.id, metadata.title, artists = metadata.artists, duration = metadata.duration, isrc = metadata.isrc))
         return loaded.copy(streamables = loaded.streamables.map { stream ->
             stream.copy(
                 title = providerName + (stream.title?.takeIf { it.isNotBlank() }?.let { " ☆ $it" } ?: ""),
@@ -416,15 +646,92 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     override suspend fun loadFeed(track: Track): Feed<Shelf>? = getMetadataExtension().client<TrackClient>().loadFeed(track)
 
-    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null): Track? = tryProvider {
+    private suspend fun searchWithCache(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean,
+        diagnostics: MutableList<String>?): Track? {
+        val key = SearchKey(streamExt, settings.getString(KEY_METADATA_EXT), metaTrack.id, metaTrack.title,
+            metaTrack.artists.map { it.name }, metaTrack.duration.toString(), metaTrack.album?.title, isDownload)
+        val gate = searchGates[(key.hashCode() and Int.MAX_VALUE) % searchGates.size]
+        if (gate.isLocked) count("search cache gate waits")
+        return gate.withLock {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val entry = synchronized(searchCache) {
+                val found = searchCache[key]
+                if (found != null && System.nanoTime() - found.created >= 300_000_000_000L) {
+                    searchCache.remove(key)
+                    null
+                } else found
+            }
+            if (entry != null) {
+                val loaded = tryProvider { streamExt.client<TrackClient>().loadTrack(entry.candidate, isDownload) }
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (loaded != null && loaded.servers.isNotEmpty() && matches(loaded, metaTrack)) {
+                    count("search cache hits")
+                    trace("search CACHE_HIT provider=${streamExt.id}")
+                    return@withLock wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
+                }
+                synchronized(searchCache) { searchCache.remove(key) }
+                count("search cache invalidations")
+            }
+            count("search cache misses")
+            val result = findTrackInternal(metaTrack, streamExt, isDownload, diagnostics)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (result != null && result.servers.isNotEmpty() && matches(result, metaTrack)) {
+                // Store identity only: no streamables, extras, URLs or provider credentials.
+                val candidate = Track(result.id, result.title,
+                    artists = result.artists.map { Artist(it.id, it.name) }, duration = result.duration)
+                synchronized(searchCache) {
+                    searchCache[key] = SearchEntry(candidate, System.nanoTime())
+                    if (searchCache.size > 128) {
+                        val iterator = searchCache.entries.iterator()
+                        iterator.next()
+                        iterator.remove()
+                        count("search cache evictions")
+                    }
+                }
+            }
+            result
+        }
+    }
+
+    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null): Track? = observe("search ${streamExt.id}") {
+        val started = System.nanoTime()
+        try {
+            kotlinx.coroutines.withTimeout(6000L) {
+                searchWithCache(metaTrack, streamExt, isDownload, diagnostics)
+            }.also {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                count("search ${streamExt.id} ${if (it == null) "unresolved" else "found"}")
+                trace("search RESULT provider=${streamExt.id} found=${it != null}")
+            }
+        } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
+            // An inner timeout leaves this coroutine active; a parent timeout does not.
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+                count("search ${streamExt.id} external timeout")
+                trace("search EXTERNAL_TIMEOUT provider=${streamExt.id} elapsedMs=${(System.nanoTime() - started) / 1000000}")
+                throw error
+            }
+            count("search ${streamExt.id} provider timeout")
+            trace("search PROVIDER_TIMEOUT provider=${streamExt.id} elapsedMs=${(System.nanoTime() - started) / 1000000}")
+            diagnostics?.add("[${streamExt.name}] Provider search timed out")
+            null
+        }
+    }
+
+    private suspend fun findTrackInternal(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>?): Track? = tryProvider {
         fun note(message: String) { diagnostics?.let { synchronized(it) { it.add("[${streamExt.name}] $message") } } }
         note("Starting provider search")
         suspend fun <T> diagnose(operation: String, block: suspend () -> T): T? {
             return try {
-                block()
+                val started = System.nanoTime()
+                trace("search PHASE_START provider=${streamExt.id} phase=$operation")
+                try { block() } finally {
+                    trace("search PHASE_END provider=${streamExt.id} phase=$operation elapsedMs=${(System.nanoTime() - started) / 1000000}")
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                generateSequence(error as Throwable?) { it.cause }.take(8)
+                    .filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
                 val chain = generateSequence(error as Throwable?) { it.cause }
                     .take(4)
                     .joinToString(" <- ") { cause ->
@@ -450,15 +757,19 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             artistName
         ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val seenTracks = mutableSetOf<String>()
+        val seenAlbums = mutableSetOf<String>()
         for ((queryIndex, query) in queries.withIndex()) {
         note("Query ${queryIndex + 1}/${queries.size}: $query")
+        trace("search QUERY provider=${streamExt.id} index=${queryIndex + 1}/${queries.size}")
         val feed = diagnose("Search feed") { searchClient.loadSearchFeed(query) }
         if (feed == null) {
             note("Search feed unavailable")
             continue
         }
         note("Search feed received")
-        val tabs = (listOf(null) + feed.notSortTabs).distinct()
+        val tabs = (listOf(null) + feed.notSortTabs).distinct().filter {
+            it?.id?.uppercase(Locale.ROOT) !in setOf("PLAYLIST", "ARTIST", "EPISODE", "SHOW", "PODCAST")
+        }
         note("Search tabs: total=${tabs.size}, notSort=${feed.notSortTabs.size}, regular=${feed.tabs.size}")
         val albums = linkedMapOf<String, Album>()
 
@@ -499,7 +810,11 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 }
                 val candidates = media.filterIsInstance<Track>()
                 note("Page candidates: ${candidates.size}; matched: ${candidates.count { matches(it, metaTrack) }}")
-                for (candidate in candidates.filter { matches(it, metaTrack) }) {
+                for (candidate in candidates.filter { candidate ->
+                    val reason = matchRejection(candidate, metaTrack)
+                    if (reason != null) count("matching rejected $reason")
+                    reason == null
+                }.sortedByDescending { sameIsrc(it, metaTrack) }) {
                     if (!seenTracks.add(candidate.id)) continue
                     val loaded = tryProvider { trackClient.loadTrack(candidate, isDownload) }
                     note("Loaded ${candidate.title}: servers=${loaded?.servers?.size ?: 0}, streamables=${loaded?.streamables?.size ?: 0}")
@@ -519,13 +834,14 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             note("AlbumClient unavailable")
         } else {
             for (album in albums.values) {
+                if (!seenAlbums.add(album.id)) continue
                 note("Opening album: ${album.title.take(90)}")
-                val loadedAlbum = tryProvider { albumClient.loadAlbum(album) }
+                val loadedAlbum = diagnose("Load album") { albumClient.loadAlbum(album) }
                 if (loadedAlbum == null) {
                     note("Unable to load album")
                     continue
                 }
-                val trackFeed = tryProvider { albumClient.loadTracks(loadedAlbum) }
+                val trackFeed = diagnose("Load album tracks") { albumClient.loadTracks(loadedAlbum) }
                 if (trackFeed == null) {
                     note("Album tracks unavailable")
                     continue
@@ -538,7 +854,7 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     for (pageNumber in 0 until 3) {
                         val page = tryProvider { paged.loadPage(cursor) } ?: break
                         note("Album ${album.title.take(40)} page ${pageNumber + 1}: tracks=${page.data.size}, matched=${page.data.count { matches(it, metaTrack) }}")
-                        for (candidate in page.data.filter { matches(it, metaTrack) }) {
+                        for (candidate in page.data.filter { matches(it, metaTrack) }.sortedByDescending { sameIsrc(it, metaTrack) }) {
                             if (!seenTracks.add(candidate.id)) continue
                             val loaded = tryProvider { trackClient.loadTrack(candidate, isDownload) }
                             note("Album track ${candidate.title}: servers=${loaded?.servers?.size ?: 0}, streamables=${loaded?.streamables?.size ?: 0}")
@@ -558,17 +874,46 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         null
     }
 
-    private fun matches(candidate: Track, wanted: Track): Boolean {
-        val artist = normalize(wanted.artists.firstOrNull()?.name.orEmpty())
+    private fun sameIsrc(candidate: Track, wanted: Track): Boolean {
+        fun code(value: String?) = value.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT)
+        val expected = code(wanted.isrc)
+        return expected.matches(Regex("[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")) && expected == code(candidate.isrc)
+    }
+
+    private fun matches(candidate: Track, wanted: Track): Boolean = matchRejection(candidate, wanted) == null
+
+    // Split explicit collaboration separators before normalization, never substrings.
+    private val collaborationSeparator = Regex("\\s+(?:feat\\.?|ft\\.?|with|x)\\s+|\\s*[&,]\\s*", RegexOption.IGNORE_CASE)
+
+    private fun collaborationParts(name: String): Set<String> =
+        collaborationSeparator.split(name).map { normalize(it) }.filter { it.isNotEmpty() }.toSet()
+
+    private fun matchRejection(candidate: Track, wanted: Track): String? {
+        val artists = wanted.artists.map { normalize(it.name) }.filter { it.isNotEmpty() }.toSet()
         var title = cleanTitle(candidate.title)
         val isFile = AUDIO_EXTENSION.containsMatchIn(candidate.title)
         val fileArtist = if (isFile) normalize(title.substringAfterLast(" - ", "")) else ""
-        val artistMatches = candidate.artists.any { normalize(it.name) == artist } ||
-            (candidate.artists.isEmpty() && fileArtist == artist)
-        if (artist.isNotEmpty() && !artistMatches) return false
-        if (isFile && fileArtist == artist && artist.isNotEmpty()) title = title.substringBeforeLast(" - ")
+        val candidateArtists = candidate.artists.map { normalize(it.name) }.toSet()
+        val artistMatches = candidateArtists.any { it in artists } ||
+            (candidate.artists.isEmpty() && fileArtist in artists)
+        val wantedGroups = wanted.artists.map { collaborationParts(it.name) }
+        val candidateGroups = candidate.artists.map { collaborationParts(it.name) }
+        val wantedParts = wantedGroups.flatten().toSet()
+        val candidateParts = candidateGroups.flatten().toSet()
+        // Require a complete group to be covered, not just one fragment of a band name.
+        val collaborationMatches = wantedParts.isNotEmpty() && candidateParts.isNotEmpty() &&
+            (wantedGroups.any { it.size > 1 && candidateParts.containsAll(it) } ||
+                candidateGroups.any { it.size > 1 && wantedParts.containsAll(it) })
+        if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted)) return "artist"
+        if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
         val wantedTitle = normalize(cleanTitle(wanted.title))
-        return wantedTitle.isNotEmpty() && normalize(title) == wantedTitle
+        if (wantedTitle.isEmpty() || normalize(title) != wantedTitle) return "title"
+        val expected = wanted.duration
+        val actual = candidate.duration
+        if (expected != null && actual != null && expected > 0 && actual > 0 && !sameIsrc(candidate, wanted)) {
+            if (kotlin.math.abs(expected - actual) > maxOf(15000L, expected / 10)) return "duration"
+        }
+        return null
     }
 
     private fun cleanTitle(title: String): String = title
@@ -588,7 +933,11 @@ class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         block()
     } catch (error: CancellationException) {
         throw error
-    } catch (_: Exception) {
+    } catch (error: Exception) {
+        generateSequence(error as Throwable?) { it.cause }.take(8)
+            .filterIsInstance<CancellationException>().firstOrNull()?.let { throw it }
+        count("provider operation errors")
+        trace("provider operation ERROR type=${error.javaClass.simpleName}")
         null
     }
 
