@@ -201,7 +201,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.5-dev.8")
+            appendLine("Combine Diagnostic Report v1.0.5-remodel.1")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -526,7 +526,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             val metadata = Json.decodeFromString<Track>(requireNotNull(streamable.extras[MATCH_TRACK]))
             val started = System.nanoTime()
             trace("deferred search START track=${metadata.id} provider=${provider.id}")
-            val found = findTrackInStreamExtension(metadata, provider, isDownload)?.servers.orEmpty()
+            val found = findTrackInStreamExtension(metadata, provider, isDownload, deferred = true)?.servers.orEmpty()
             trace("deferred search END provider=${provider.id} count=${found.size} elapsedMs=${(System.nanoTime() - started) / 1000000}")
             require(found.isNotEmpty()) { "Combine: '${provider.name}' could not find '${metadata.title}'." }
             return loadProviderSources(provider, found, isDownload)
@@ -693,10 +693,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         }
     }
 
-    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null): Track? = observe("search ${streamExt.id}") {
+    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null, deferred: Boolean = false): Track? = observe("search ${streamExt.id}") {
         val started = System.nanoTime()
         try {
-            kotlinx.coroutines.withTimeout(6000L) {
+            val budget = if (deferred) 12000L else 6000L
+            trace("search BUDGET provider=${streamExt.id} deferred=$deferred timeoutMs=$budget")
+            kotlinx.coroutines.withTimeout(budget) {
                 searchWithCache(metaTrack, streamExt, isDownload, diagnostics)
             }.also {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -768,13 +770,22 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         }
         note("Search feed received")
         val tabs = (listOf(null) + feed.notSortTabs).distinct().filter {
-            it?.id?.uppercase(Locale.ROOT) !in setOf("PLAYLIST", "ARTIST", "EPISODE", "SHOW", "PODCAST")
+            it?.id?.uppercase(Locale.ROOT) !in setOf("PLAYLIST", "PLAYLISTS", "ARTIST", "ARTISTS", "EPISODE", "EPISODES", "SHOW", "SHOWS", "PODCAST", "PODCASTS")
         }
+        val orderedTabs = if (streamExt.id == "Youtube_music") tabs.sortedBy { tab ->
+            when (tab?.id?.uppercase(Locale.ROOT)) {
+                "SONG", "SONGS", "TRACK", "TRACKS" -> 0
+                null -> 1
+                "ALL" -> 2
+                "VIDEO", "VIDEOS" -> 3
+                else -> 4
+            }
+        } else tabs
         note("Search tabs: total=${tabs.size}, notSort=${feed.notSortTabs.size}, regular=${feed.tabs.size}")
         val albums = linkedMapOf<String, Album>()
 
         // Prefer direct track matches before attempting album-based resolution.
-        for (tab in tabs) {
+        for (tab in orderedTabs) {
             note("Opening tab: ${tab?.toString()?.take(100) ?: "default"}")
             val paged = diagnose("Open tab ${tab?.id ?: "default"}") { feed.getPagedData(tab).pagedData }
             if (paged == null) {
@@ -809,6 +820,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                         .eachCount().entries.joinToString(",") { "${it.key}:${it.value}" }.take(180))
                 }
                 val candidates = media.filterIsInstance<Track>()
+                trace("search CANDIDATES provider=${streamExt.id} tab=${tab?.id ?: "default"} count=${candidates.size} matched=${candidates.count { matches(it, metaTrack) }}")
                 note("Page candidates: ${candidates.size}; matched: ${candidates.count { matches(it, metaTrack) }}")
                 for (candidate in candidates.filter { candidate ->
                     val reason = matchRejection(candidate, metaTrack)
@@ -816,7 +828,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     reason == null
                 }.sortedByDescending { sameIsrc(it, metaTrack) }) {
                     if (!seenTracks.add(candidate.id)) continue
-                    val loaded = tryProvider { trackClient.loadTrack(candidate, isDownload) }
+                    val loaded = diagnose("Load candidate track") { trackClient.loadTrack(candidate, isDownload) }
+                    trace("search CANDIDATE_LOADED provider=${streamExt.id} servers=${loaded?.servers?.size ?: 0}")
                     note("Loaded ${candidate.title}: servers=${loaded?.servers?.size ?: 0}, streamables=${loaded?.streamables?.size ?: 0}")
                     if (loaded != null && loaded.servers.isNotEmpty()) {
                         return@tryProvider wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
