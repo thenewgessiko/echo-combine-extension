@@ -83,7 +83,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     private var peakRequests = 0
     private var sessionStarted = System.currentTimeMillis()
     private data class SearchKey(val provider: MusicExtension, val metadataProvider: String?, val id: String,
-        val title: String, val artists: List<String>, val duration: String, val album: String?, val download: Boolean)
+        val title: String, val artists: List<String>, val duration: String, val isrc: String, val download: Boolean)
     private data class SearchEntry(val candidate: Track, val created: Long)
     private val searchCache = LinkedHashMap<SearchKey, SearchEntry>(128, 0.75f, true)
     private val searchGates = Array(32) { Mutex() }
@@ -201,7 +201,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.5-Rework.1")
+            appendLine("Combine Diagnostic Report v1.0.5-Rework.2")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -648,8 +648,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private suspend fun searchWithCache(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean,
         diagnostics: MutableList<String>?): Track? {
-        val key = SearchKey(streamExt, settings.getString(KEY_METADATA_EXT), metaTrack.id, metaTrack.title,
-            metaTrack.artists.map { it.name }, metaTrack.duration.toString(), metaTrack.album?.title, isDownload)
+        val key = SearchKey(streamExt, settings.getString(KEY_METADATA_EXT), metaTrack.id, normalize(cleanTitle(metaTrack.title)),
+            metaTrack.artists.map { normalize(it.name) }.sorted(), metaTrack.duration.toString(),
+            metaTrack.isrc.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT), isDownload)
         val gate = searchGates[(key.hashCode() and Int.MAX_VALUE) % searchGates.size]
         if (gate.isLocked) count("search cache gate waits")
         return gate.withLock {
@@ -676,9 +677,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             val result = findTrackInternal(metaTrack, streamExt, isDownload, diagnostics)
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             if (result != null && result.servers.isNotEmpty() && matches(result, metaTrack)) {
+                count("search cache stores")
+                trace("search CACHE_STORE provider=${streamExt.id}")
                 // Store identity only: no streamables, extras, URLs or provider credentials.
                 val candidate = Track(result.id, result.title,
-                    artists = result.artists.map { Artist(it.id, it.name) }, duration = result.duration)
+                    artists = result.artists.map { Artist(it.id, it.name) }, duration = result.duration, isrc = result.isrc)
                 synchronized(searchCache) {
                     searchCache[key] = SearchEntry(candidate, System.nanoTime())
                     if (searchCache.size > 128) {
@@ -689,6 +692,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     }
                 }
             }
+            if (result != null && !matches(result, metaTrack)) count("search cache store rejected")
             result
         }
     }
@@ -783,6 +787,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         } else tabs
         note("Search tabs: total=${tabs.size}, notSort=${feed.notSortTabs.size}, regular=${feed.tabs.size}")
         val albums = linkedMapOf<String, Album>()
+        val checkedCandidates = mutableSetOf<String>()
 
         // Prefer direct track matches before attempting album-based resolution.
         for (tab in orderedTabs) {
@@ -819,9 +824,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     note("Media types: " + media.groupingBy { it.javaClass.simpleName }
                         .eachCount().entries.joinToString(",") { "${it.key}:${it.value}" }.take(180))
                 }
-                val candidates = media.filterIsInstance<Track>()
+                val candidates = media.filterIsInstance<Track>().filter { candidate ->
+                    val fingerprint = listOf(candidate.id, candidate.title, candidate.artists.map { it.name }, candidate.duration, candidate.isrc).toString()
+                    checkedCandidates.add(fingerprint).also { if (!it) count("search duplicate candidates") }
+                }
                 trace("search CANDIDATES provider=${streamExt.id} tab=${tab?.id ?: "default"} count=${candidates.size} matched=${candidates.count { matches(it, metaTrack) }}")
-                note("Page candidates: ${candidates.size}; matched: ${candidates.count { matches(it, metaTrack) }}")
+                if (diagnostics != null) note("Page candidates: ${candidates.size}")
                 for (candidate in candidates.filter { candidate ->
                     val reason = matchRejection(candidate, metaTrack)
                     if (reason != null) count("matching rejected $reason")
@@ -846,7 +854,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         if (albumClient == null) {
             note("AlbumClient unavailable")
         } else {
-            for (album in albums.values) {
+            for (album in albums.values.sortedByDescending { albumTitle.isNotBlank() && normalize(it.title) == normalize(albumTitle) }) {
                 if (!seenAlbums.add(album.id)) continue
                 note("Opening album: ${album.title.take(90)}")
                 val loadedAlbum = diagnose("Load album") { albumClient.loadAlbum(album) }
@@ -861,15 +869,15 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 }
                 val albumTabs = (listOf(null) + trackFeed.notSortTabs).distinct()
                 for (tab in albumTabs) {
-                    val paged = tryProvider { trackFeed.getPagedData(tab).pagedData } ?: continue
+                    val paged = diagnose("Open album track tab") { trackFeed.getPagedData(tab).pagedData } ?: continue
                     var cursor: String? = null
                     val visitedCursors = mutableSetOf<String>()
                     for (pageNumber in 0 until 3) {
-                        val page = tryProvider { paged.loadPage(cursor) } ?: break
+                        val page = diagnose("Load album track page") { paged.loadPage(cursor) } ?: break
                         note("Album ${album.title.take(40)} page ${pageNumber + 1}: tracks=${page.data.size}, matched=${page.data.count { matches(it, metaTrack) }}")
                         for (candidate in page.data.filter { matches(it, metaTrack) }.sortedByDescending { sameIsrc(it, metaTrack) }) {
                             if (!seenTracks.add(candidate.id)) continue
-                            val loaded = tryProvider { trackClient.loadTrack(candidate, isDownload) }
+                            val loaded = diagnose("Load album candidate track") { trackClient.loadTrack(candidate, isDownload) }
                             note("Album track ${candidate.title}: servers=${loaded?.servers?.size ?: 0}, streamables=${loaded?.streamables?.size ?: 0}")
                             if (loaded != null && loaded.servers.isNotEmpty()) {
                                 return@tryProvider wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
