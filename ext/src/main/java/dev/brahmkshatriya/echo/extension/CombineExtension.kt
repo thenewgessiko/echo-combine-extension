@@ -919,6 +919,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 candidateGroups.any { it.size > 1 && wantedParts.containsAll(it) })
         if (artists.isNotEmpty() && !artistMatches && !collaborationMatches && !sameIsrc(candidate, wanted)) return "artist"
         if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
+        if (versionMarkers(candidate.title) != versionMarkers(wanted.title)) return "version"
         val wantedTitle = normalize(cleanTitle(wanted.title))
         if (wantedTitle.isEmpty() || normalize(title) != wantedTitle) return "title"
         val expected = wanted.duration
@@ -929,9 +930,18 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return null
     }
 
+    private fun versionMarkers(title: String): Set<String> =
+        Regex("""\b(?:remix|live|acoustic|instrumental|slowed|sped\s+up|speed\s+up|nightcore|karaoke|remaster(?:ed)?)\b""")
+            .findAll(normalize(title)).map { it.value }.toSet()
+
     private fun cleanTitle(title: String): String = title
         .replace(AUDIO_EXTENSION, "")
         .replace(FEATURE_BRACKETS, "")
+        .replace(Regex("""\s*[\[(]\s*(?:official audio|official music video|official video|lyric video|lyrics|audio)\s*[\])]\s*$""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s+[-–—]\s+(?:official audio|official music video|official video|lyric video|lyrics|audio)\s*$""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s+[-–—]\s+prod(?:uced)?\.?\s+by\s+.+$""", RegexOption.IGNORE_CASE)) { match ->
+            if (versionMarkers(match.value).isEmpty()) "" else match.value
+        }
         .replace(FEATURE_SUFFIX, "")
         .trim()
 
