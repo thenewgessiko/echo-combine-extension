@@ -201,7 +201,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.5-Rework.2")
+            appendLine("Combine Diagnostic Report v1.0.5-Rework.3")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -665,7 +665,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             if (entry != null) {
                 val loaded = tryProvider { streamExt.client<TrackClient>().loadTrack(entry.candidate, isDownload) }
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                if (loaded != null && loaded.servers.isNotEmpty() && matches(loaded, metaTrack)) {
+                if (loaded != null && loaded.servers.isNotEmpty() && loaded.id == entry.candidate.id && matches(entry.candidate, metaTrack)) {
                     count("search cache hits")
                     trace("search CACHE_HIT provider=${streamExt.id}")
                     return@withLock wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
@@ -674,14 +674,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                 count("search cache invalidations")
             }
             count("search cache misses")
-            val result = findTrackInternal(metaTrack, streamExt, isDownload, diagnostics)
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            if (result != null && result.servers.isNotEmpty() && matches(result, metaTrack)) {
-                count("search cache stores")
-                trace("search CACHE_STORE provider=${streamExt.id}")
-                // Store identity only: no streamables, extras, URLs or provider credentials.
-                val candidate = Track(result.id, result.title,
-                    artists = result.artists.map { Artist(it.id, it.name) }, duration = result.duration, isrc = result.isrc)
+            val result = findTrackInternal(metaTrack, streamExt, isDownload, diagnostics) { matched ->
+                // Cache the validated search identity, not rewritten provider metadata.
+                val candidate = Track(matched.id, matched.title,
+                    artists = matched.artists.map { Artist(it.id, it.name) }, duration = matched.duration, isrc = matched.isrc)
                 synchronized(searchCache) {
                     searchCache[key] = SearchEntry(candidate, System.nanoTime())
                     if (searchCache.size > 128) {
@@ -691,8 +687,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                         count("search cache evictions")
                     }
                 }
+                count("search cache stores")
+                trace("search CACHE_STORE_VALIDATED provider=${streamExt.id}")
             }
-            if (result != null && !matches(result, metaTrack)) count("search cache store rejected")
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             result
         }
     }
@@ -723,7 +721,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         }
     }
 
-    private suspend fun findTrackInternal(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>?): Track? = tryProvider {
+    private suspend fun findTrackInternal(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>?, onMatch: (Track) -> Unit): Track? = tryProvider {
         fun note(message: String) { diagnostics?.let { synchronized(it) { it.add("[${streamExt.name}] $message") } } }
         note("Starting provider search")
         suspend fun <T> diagnose(operation: String, block: suspend () -> T): T? {
@@ -828,18 +826,21 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                     val fingerprint = listOf(candidate.id, candidate.title, candidate.artists.map { it.name }, candidate.duration, candidate.isrc).toString()
                     checkedCandidates.add(fingerprint).also { if (!it) count("search duplicate candidates") }
                 }
-                trace("search CANDIDATES provider=${streamExt.id} tab=${tab?.id ?: "default"} count=${candidates.size} matched=${candidates.count { matches(it, metaTrack) }}")
-                if (diagnostics != null) note("Page candidates: ${candidates.size}")
-                for (candidate in candidates.filter { candidate ->
+                val matchedCandidates = candidates.filter { candidate ->
                     val reason = matchRejection(candidate, metaTrack)
                     if (reason != null) count("matching rejected $reason")
                     reason == null
-                }.sortedByDescending { sameIsrc(it, metaTrack) }) {
+                }.sortedByDescending { sameIsrc(it, metaTrack) }
+                trace("search CANDIDATES provider=${streamExt.id} tab=${tab?.id ?: "default"} count=${candidates.size} matched=${matchedCandidates.size}")
+                for (candidate in matchedCandidates) {
                     if (!seenTracks.add(candidate.id)) continue
                     val loaded = diagnose("Load candidate track") { trackClient.loadTrack(candidate, isDownload) }
                     trace("search CANDIDATE_LOADED provider=${streamExt.id} servers=${loaded?.servers?.size ?: 0}")
                     note("Loaded ${candidate.title}: servers=${loaded?.servers?.size ?: 0}, streamables=${loaded?.streamables?.size ?: 0}")
                     if (loaded != null && loaded.servers.isNotEmpty()) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        if (loaded.id == candidate.id) onMatch(candidate)
+                        else count("search cache identity changed")
                         return@tryProvider wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
                     }
                 }
@@ -880,7 +881,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
                             val loaded = diagnose("Load album candidate track") { trackClient.loadTrack(candidate, isDownload) }
                             note("Album track ${candidate.title}: servers=${loaded?.servers?.size ?: 0}, streamables=${loaded?.streamables?.size ?: 0}")
                             if (loaded != null && loaded.servers.isNotEmpty()) {
-                                return@tryProvider wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
+                                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        if (loaded.id == candidate.id) onMatch(candidate)
+                        else count("search cache identity changed")
+                        return@tryProvider wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
                             }
                         }
                         val next = page.continuation ?: break
