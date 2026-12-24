@@ -19,7 +19,7 @@ class ExtensionUnitTest {
     private fun track(title: String = "Evil Deeds", artist: String = "Eminem", id: String = title) =
         Track(id, title, artists = listOf(Artist(artist, artist)))
 
-    private class Provider(var results: List<Track> = emptyList()) : ExtensionClient, TrackClient, SearchFeedClient {
+    private open class Provider(var results: List<Track> = emptyList()) : ExtensionClient, TrackClient, SearchFeedClient {
         override suspend fun getSettingItems() = emptyList<dev.brahmkshatriya.echo.common.settings.Setting>()
         override fun setSettings(settings: dev.brahmkshatriya.echo.common.settings.Settings) {}
 
@@ -63,6 +63,77 @@ class ExtensionUnitTest {
         }
 
         override suspend fun loadFeed(track: Track): Feed<Shelf>? = null
+    }
+
+    private class AlbumProvider : Provider(), dev.brahmkshatriya.echo.common.clients.AlbumClient {
+        val opened = mutableListOf<String>()
+        var tracks = emptyList<Track>()
+        override suspend fun loadAlbum(album: Album): Album {
+            opened.add(album.id)
+            delay(1500)
+            return album
+        }
+        override suspend fun loadTracks(album: Album): Feed<Track> = tracks.toFeed()
+        override suspend fun loadFeed(album: Album): Feed<Shelf>? = null
+    }
+
+    @Test
+    fun manualSwitchTriesTitleBeforeOpeningAlbums() = runTest {
+        val wanted = track("Blood In Your Eyes", "Tove Lo", "spotify-id")
+            .copy(album = Album("source", "Soundtrack"), duration = 161219L, isrc = "USAT22606582")
+        val backup = AlbumProvider().apply {
+            beforeSearch = {
+                delay(515)
+                searchFeed = if (lastQuery == wanted.title) null else listOf<Shelf>(
+                    Shelf.Lists.Tracks("tracks", "Tracks", List(112) { track("Other $it") }),
+                    Shelf.Lists.Items("albums", "Albums", List(8) { Album("a$it", "Other $it") })
+                ).toFeed()
+                results = listOf(wanted.copy(id = "exact"))
+            }
+        }
+        val config = settings(true).apply { putString("stream_extension_1", "deezer") }
+        val combine = combine(config, "metadata" to Provider(), "audio" to Provider(listOf(wanted)), "deezer" to backup)
+        val selected = combine.loadTrack(wanted, false).servers[1]
+        kotlinx.coroutines.withTimeout(6000L) { combine.loadStreamableMedia(selected, false) }
+        assertEquals(2, backup.searches)
+        assertTrue(backup.opened.isEmpty())
+        assertEquals("exact", backup.loadedStreamable?.id)
+    }
+
+    @Test
+    fun exactAlbumBeyondFirstEightWinsAndRemixIsRejected() = runTest {
+        val wanted = track().copy(album = Album("source", "Soundtrack"))
+        val audio = AlbumProvider().apply {
+            searchFeed = listOf<Shelf>(Shelf.Lists.Items("albums", "Albums",
+                List(10) { Album("other$it", "Other $it") } + Album("correct", "Soundtrack")
+            )).toFeed()
+            tracks = listOf(track("Evil Deeds (Remix)", id = "mix"), track(id = "original"))
+        }
+        val combine = combine(settings(true), "metadata" to Provider(), "audio" to audio)
+        assertEquals("original", combine.loadTrack(wanted, false).servers.first().id)
+        assertEquals(listOf("correct"), audio.opened)
+        assertEquals(2, audio.searches)
+    }
+
+    @Test
+    fun manualDiscoveryStopsNewQueriesAfterFourSeconds() = runTest {
+        var clock = 0L
+        val audio = Provider(listOf(track()))
+        val backup = Provider().apply { beforeSearch = { clock += 2_100_000_000L } }
+        val combine = object : CombineExtension() {
+            override fun discoveryTimeNanos() = clock
+        }
+        combine.setSettings(settings(true).apply { putString("stream_extension_1", "backup") })
+        combine.setMusicExtensions(listOf(extension("metadata", Provider()), extension("audio", audio), extension("backup", backup)))
+        val selected = combine.loadTrack(track(), false).servers[1]
+        try {
+            combine.loadStreamableMedia(selected, false)
+            fail("Expected exhausted discovery")
+        } catch (error: IllegalArgumentException) {
+            assertTrue(error.message.orEmpty().contains("could not find"))
+        }
+        assertEquals(2, backup.searches)
+        assertEquals(0, backup.streamLoads)
     }
 
     private fun extension(id: String, provider: Provider): MusicExtension = MusicExtension(
