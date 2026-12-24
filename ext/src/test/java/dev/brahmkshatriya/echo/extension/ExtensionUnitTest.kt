@@ -8,6 +8,7 @@ import dev.brahmkshatriya.echo.common.helpers.Injectable
 import dev.brahmkshatriya.echo.common.models.*
 import dev.brahmkshatriya.echo.common.models.Feed.Companion.toFeed
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
@@ -75,6 +76,77 @@ class ExtensionUnitTest {
         }
         override suspend fun loadTracks(album: Album): Feed<Track> = tracks.toFeed()
         override suspend fun loadFeed(album: Album): Feed<Shelf>? = null
+    }
+
+    @Test
+    fun isrcTitleVariationNeedsArtistDurationAndCompatibleEdition() = runTest {
+        val wanted = track("Midnight").copy(isrc = "USAT22606582", duration = 161219L)
+        val variant = wanted.copy(title = "Mid Night", id = "accepted", duration = 164219L)
+        val rejected = listOf(
+            variant.copy(id = "missing", duration = null),
+            variant.copy(id = "long", duration = 164220L),
+            variant.copy(id = "unknown", isrc = null),
+            variant.copy(id = "different", isrc = "USAT22606583"),
+            variant.copy(id = "credit", artists = listOf(Artist("x", "Someone Else"))),
+            variant.copy(id = "mix", title = "Mid Night (Remix)"),
+            variant.copy(id = "live", title = "Mid Night (Live)"),
+            variant.copy(id = "radio", title = "Mid Night (Radio Edit)"),
+            variant.copy(id = "other", title = "Another Song")
+        )
+        for (priority in listOf(false, true)) {
+            val provider = Provider(rejected + variant)
+            val client = combine(settings(priority), "metadata" to Provider(), "audio" to provider)
+            repeat(2) { assertEquals("accepted", client.loadTrack(wanted, false).servers.single().id) }
+            assertEquals(1, provider.searches)
+        }
+    }
+
+    @Test
+    fun identicalHashDifferentKeysCanSearchTogether() = runTest {
+        val first = track(id = "Aa")
+        val second = track(id = "BB")
+        assertEquals(first.id.hashCode(), second.id.hashCode())
+        val ready = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val provider = Provider(listOf(track())).apply {
+            beforeSearch = {
+                if (searches == 2) ready.complete(Unit)
+                ready.await()
+            }
+        }
+        val client = combine(settings(), "metadata" to Provider(), "audio" to provider)
+        kotlinx.coroutines.withTimeout(1000L) {
+            val a = async { client.loadTrack(first, false) }
+            val b = async { client.loadTrack(second, false) }
+            assertEquals(1, a.await().servers.size)
+            assertEquals(1, b.await().servers.size)
+        }
+    }
+
+    @Test
+    fun duplicateWaitersLeaveClassicSlotsForIndependentTrack() = runTest {
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val provider = Provider(listOf(track(), track("Other"))).apply {
+            beforeSearch = {
+                if (searches == 1) {
+                    started.complete(Unit)
+                    release.await()
+                }
+            }
+        }
+        val client = combine(settings(), "metadata" to Provider(), "audio" to provider)
+        kotlinx.coroutines.withTimeout(1000L) {
+            val first = async { client.loadTrack(track(), false) }
+            started.await()
+            val duplicates = List(4) { async { client.loadTrack(track(), false) } }
+            delay(10L)
+            assertEquals(1, client.loadTrack(track("Other"), false).servers.size)
+            duplicates.first().cancel()
+            release.complete(Unit)
+            first.await()
+            duplicates.drop(1).forEach { it.await() }
+            assertEquals(2, provider.searches)
+        }
     }
 
     @Test

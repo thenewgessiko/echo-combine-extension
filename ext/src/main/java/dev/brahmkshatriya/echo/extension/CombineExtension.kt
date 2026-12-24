@@ -38,7 +38,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
@@ -86,7 +85,11 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         val title: String, val artists: List<String>, val duration: String, val isrc: String, val download: Boolean)
     private data class SearchEntry(val candidate: Track, val created: Long)
     private val searchCache = LinkedHashMap<SearchKey, SearchEntry>(128, 0.75f, true)
-    private val searchGates = Array(32) { Mutex() }
+    private class SearchGate {
+        val mutex = Mutex()
+        var users = 0
+    }
+    private val searchGates = mutableMapOf<SearchKey, SearchGate>()
     private val metadataGate = Mutex()
     private var metadataCooldownUntil = 0L
 
@@ -201,7 +204,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.6-dev.1")
+            appendLine("Combine Diagnostic Report v1.0.6-dev.2")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -475,10 +478,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         trace("classic START providers=${exts.size} concurrency=4")
         val results = exts.map { ext ->
             async {
-                classicSearchSlots.withPermit {
-                    findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics)
-                        ?.streamables.orEmpty().sortedByDescending { it.quality }
-                }
+                findTrackInStreamExtension(metaTrack, ext, isDownload, diagnostics, classic = true)
+                    ?.streamables.orEmpty().sortedByDescending { it.quality }
             }
         }.awaitAll().flatten()
         trace("classic END providers=${exts.size} streams=${results.size}")
@@ -646,58 +647,97 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     override suspend fun loadFeed(track: Track): Feed<Shelf>? = getMetadataExtension().client<TrackClient>().loadFeed(track)
 
-    private suspend fun searchWithCache(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean,
-        diagnostics: MutableList<String>?, deadline: Long): Track? {
-        val key = SearchKey(streamExt, settings.getString(KEY_METADATA_EXT), metaTrack.id, normalize(cleanTitle(metaTrack.title)),
-            metaTrack.artists.map { normalize(it.name) }.sorted(), metaTrack.duration.toString(),
-            metaTrack.isrc.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT), isDownload)
-        val gate = searchGates[(key.hashCode() and Int.MAX_VALUE) % searchGates.size]
-        if (gate.isLocked) count("search cache gate waits")
-        return gate.withLock {
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val entry = synchronized(searchCache) {
-                val found = searchCache[key]
-                if (found != null && System.nanoTime() - found.created >= 300_000_000_000L) {
-                    searchCache.remove(key)
-                    null
-                } else found
-            }
-            if (entry != null) {
-                val loaded = tryProvider { streamExt.client<TrackClient>().loadTrack(entry.candidate, isDownload) }
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                if (loaded != null && loaded.servers.isNotEmpty() && loaded.id == entry.candidate.id && matches(entry.candidate, metaTrack)) {
-                    count("search cache hits")
-                    trace("search CACHE_HIT provider=${streamExt.id}")
-                    return@withLock wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
-                }
-                synchronized(searchCache) { searchCache.remove(key) }
-                count("search cache invalidations")
-            }
-            count("search cache misses")
-            val result = findTrackInternal(metaTrack, streamExt, isDownload, diagnostics, deadline) { matched ->
-                // Cache the validated search identity, not rewritten provider metadata.
-                val candidate = Track(matched.id, matched.title,
-                    artists = matched.artists.map { Artist(it.id, it.name) }, duration = matched.duration, isrc = matched.isrc)
-                synchronized(searchCache) {
-                    searchCache[key] = SearchEntry(candidate, System.nanoTime())
-                    if (searchCache.size > 128) {
-                        val iterator = searchCache.entries.iterator()
-                        iterator.next()
-                        iterator.remove()
-                        count("search cache evictions")
-                    }
-                }
-                count("search cache stores")
-                trace("search CACHE_STORE_VALIDATED provider=${streamExt.id}")
-            }
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            result
+    // Register waiters before suspending so cancellation cannot orphan a lock.
+    private suspend fun <T> coordinated(key: SearchKey, classic: Boolean, block: suspend () -> T): T {
+        val gate = synchronized(searchGates) {
+            searchGates.getOrPut(key) { SearchGate() }.also { it.users++ }
         }
+        try {
+            val start = System.nanoTime()
+            val busy = !gate.mutex.tryLock()
+            if (busy) {
+                count("search cache gate waits")
+                gate.mutex.lock()
+            }
+            try {
+                if (busy) trace("search CACHE_WAIT provider=${key.provider.id} elapsedMs=${(System.nanoTime() - start) / 1_000_000}")
+                if (!classic) return block()
+                // A duplicate waiting on its key must never occupy a Classic slot.
+                val queued = System.nanoTime()
+                classicSearchSlots.acquire()
+                return try {
+                    trace("classic SLOT_WAIT provider=${key.provider.id} elapsedMs=${(System.nanoTime() - queued) / 1_000_000}")
+                    block()
+                } finally {
+                    classicSearchSlots.release()
+                }
+            } finally {
+                gate.mutex.unlock()
+            }
+        } finally {
+            synchronized(searchGates) {
+                gate.users--
+                if (gate.users == 0) searchGates.remove(key)
+            }
+        }
+    }
+
+    private suspend fun searchWithCache(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean,
+        diagnostics: MutableList<String>?, deadline: Long, key: SearchKey): Track? {
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val entry = synchronized(searchCache) {
+            val found = searchCache[key]
+            if (found != null && System.nanoTime() - found.created >= 300_000_000_000L) {
+                searchCache.remove(key)
+                null
+            } else found
+        }
+        if (entry != null) {
+            val loaded = tryProvider { streamExt.client<TrackClient>().loadTrack(entry.candidate, isDownload) }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (loaded != null && loaded.servers.isNotEmpty() && loaded.id == entry.candidate.id && matches(entry.candidate, metaTrack, streamExt.id)) {
+                count("search cache hits")
+                trace("search CACHE_HIT provider=${streamExt.id}")
+                return wrapStreams(loaded, metaTrack, streamExt.id, streamExt.name)
+            }
+            synchronized(searchCache) { searchCache.remove(key) }
+            count("search cache invalidations")
+        }
+        count("search cache misses")
+        val result = findTrackInternal(metaTrack, streamExt, isDownload, diagnostics, deadline) { matched ->
+            // Cache the validated search identity, not rewritten provider metadata.
+            val candidate = Track(matched.id, matched.title,
+                artists = matched.artists.map { Artist(it.id, it.name) }, duration = matched.duration, isrc = matched.isrc)
+            synchronized(searchCache) {
+                searchCache[key] = SearchEntry(candidate, System.nanoTime())
+                if (searchCache.size > 128) {
+                    val iterator = searchCache.entries.iterator()
+                    iterator.next()
+                    iterator.remove()
+                    count("search cache evictions")
+                }
+            }
+            count("search cache stores")
+            trace("search CACHE_STORE_VALIDATED provider=${streamExt.id}")
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        return result
     }
 
     internal open fun discoveryTimeNanos(): Long = System.nanoTime()
 
-    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null, deferred: Boolean = false): Track? = observe("search ${streamExt.id}") {
+    private suspend fun findTrackInStreamExtension(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean, diagnostics: MutableList<String>? = null, deferred: Boolean = false, classic: Boolean = false): Track? {
+        val key = SearchKey(streamExt, settings.getString(KEY_METADATA_EXT), metaTrack.id, normalize(cleanTitle(metaTrack.title)),
+            metaTrack.artists.map { normalize(it.name) }.sorted(), metaTrack.duration.toString(),
+            metaTrack.isrc.orEmpty().replace("-", "").trim().uppercase(Locale.ROOT), isDownload)
+        if (!classic) return timedSearch(metaTrack, streamExt, isDownload, diagnostics, deferred, key, coordinatedAlready = false)
+        return coordinated(key, classic) {
+            timedSearch(metaTrack, streamExt, isDownload, diagnostics, deferred, key)
+        }
+    }
+
+    private suspend fun timedSearch(metaTrack: Track, streamExt: MusicExtension, isDownload: Boolean,
+        diagnostics: MutableList<String>?, deferred: Boolean, key: SearchKey, coordinatedAlready: Boolean = true): Track? = observe("search ${streamExt.id}") {
         val started = System.nanoTime()
         try {
             val budget = if (deferred) 12000L else 6000L
@@ -707,7 +747,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             val deadline = discoveryTimeNanos() + discoveryMs * 1_000_000L
             trace("search BUDGET provider=${streamExt.id} deferred=$deferred timeoutMs=$budget discoveryMs=$discoveryMs")
             kotlinx.coroutines.withTimeout(budget) {
-                searchWithCache(metaTrack, streamExt, isDownload, diagnostics, deadline)
+                if (coordinatedAlready) searchWithCache(metaTrack, streamExt, isDownload, diagnostics, deadline, key)
+                else coordinated(key, false) {
+                    searchWithCache(metaTrack, streamExt, isDownload, diagnostics, deadline, key)
+                }
             }.also {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 count("search ${streamExt.id} ${if (it == null) "unresolved" else "found"}")
@@ -802,7 +845,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         fun rankedMatches(tracks: List<Track>, phase: String): List<Track> {
             val reasons = mutableMapOf<String, Int>()
             val accepted = tracks.filterIndexed { index, candidate ->
-                val reason = matchRejection(candidate, metaTrack) ?: return@filterIndexed true
+                val reason = matchRejection(candidate, metaTrack, allowTitleVariant = !streamExt.id.equals("soundcloud", true)) { difference ->
+                    trace("search ISRC_TITLE provider=${streamExt.id} phase=$phase candidate=${index + 1} $difference")
+                } ?: return@filterIndexed true
                 count("matching rejected $reason")
                 reasons[reason] = (reasons[reason] ?: 0) + 1
                 if (reasons[reason] == 1) {
@@ -974,7 +1019,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         return expected.matches(Regex("[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")) && expected == code(candidate.isrc)
     }
 
-    private fun matches(candidate: Track, wanted: Track): Boolean = matchRejection(candidate, wanted) == null
+    private fun matches(candidate: Track, wanted: Track, provider: String): Boolean =
+        matchRejection(candidate, wanted, allowTitleVariant = !provider.equals("soundcloud", true)) == null
 
     // Split explicit collaboration separators before normalization, never substrings.
     private val collaborationSeparator = Regex("\\s+(?:feat\\.?|ft\\.?|with|x)\\s+|\\s*[&,]\\s*", RegexOption.IGNORE_CASE)
@@ -982,7 +1028,12 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     private fun collaborationParts(name: String): Set<String> =
         collaborationSeparator.split(name).map { normalize(it) }.filter { it.isNotEmpty() }.toSet()
 
-    private fun matchRejection(candidate: Track, wanted: Track): String? {
+    private val creditSuffix = Regex("""\s+(?:feat|featuring|ft|prod by|produced by) .+$""")
+    private val protectedEdition = Regex("""\b(?:mix|edit|radio|extended|dub|demo|cover|clean|explicit|version|vip|rework|original|mono|stereo|reprise|deluxe|session)\b""")
+
+    private fun titleCore(title: String) = title.replace(creditSuffix, "").replace(" ", "")
+
+    private fun matchRejection(candidate: Track, wanted: Track, allowTitleVariant: Boolean = true, report: ((String) -> Unit)? = null): String? {
         val artists = wanted.artists.map { normalize(it.name) }.filter { it.isNotEmpty() }.toSet()
         var title = cleanTitle(candidate.title)
         val isFile = AUDIO_EXTENSION.containsMatchIn(candidate.title)
@@ -1002,25 +1053,50 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         if (isFile && fileArtist in artists) title = title.substringBeforeLast(" - ")
         if (versionMarkers(candidate.title) != versionMarkers(wanted.title)) return "version"
         val wantedTitle = normalize(cleanTitle(wanted.title))
-        if (wantedTitle.isEmpty() || normalize(title) != wantedTitle) return "title"
+        val actualTitle = normalize(title)
         val expected = wanted.duration
         val actual = candidate.duration
+        if (wantedTitle.isEmpty()) return "title"
+        if (actualTitle != wantedTitle) {
+            if (!allowTitleVariant || !sameIsrc(candidate, wanted)) return "title"
+            val delta = if (actual != null && expected != null && actual > 0 && expected > 0)
+                kotlin.math.abs(actual - expected) else null
+            val reason = when {
+                versionMarkers(candidate.title).isNotEmpty() ||
+                    protectedEdition.containsMatchIn(normalize(candidate.title)) ||
+                    protectedEdition.containsMatchIn(normalize(wanted.title)) -> "version"
+                !artistMatches && !collaborationMatches -> "artist"
+                delta == null || delta > 3000L -> "duration"
+                titleCore(wantedTitle).length < 4 || titleCore(wantedTitle) != titleCore(actualTitle) -> "title"
+                else -> null
+            }
+            report?.invoke("wantedLength=${wantedTitle.length} actualLength=${actualTitle.length} " +
+                "commonPrefix=${wantedTitle.commonPrefixWith(actualTitle).length} deltaMs=$delta result=${reason ?: "accepted"}")
+            return reason
+        }
         if (expected != null && actual != null && expected > 0 && actual > 0 && !sameIsrc(candidate, wanted)) {
             if (kotlin.math.abs(expected - actual) > maxOf(15000L, expected / 10)) return "duration"
         }
         return null
     }
 
+    private val versionPattern = Regex("""\b(?:remix|live|acoustic|instrumental|slowed|sped\s+up|speed\s+up|nightcore|karaoke|remaster(?:ed)?)\b""")
     private fun versionMarkers(title: String): Set<String> =
-        Regex("""\b(?:remix|live|acoustic|instrumental|slowed|sped\s+up|speed\s+up|nightcore|karaoke|remaster(?:ed)?)\b""")
-            .findAll(normalize(title)).map { it.value }.toSet()
+        versionPattern.findAll(normalize(title)).map { it.value }.toSet()
+
+    private val officialBracketSuffix = Regex("""\s*[\[(]\s*(?:official audio|official music video|official video|lyric video|lyrics|audio)\s*[\])]\s*$""", RegexOption.IGNORE_CASE)
+    private val officialPlainSuffix = Regex("""\s+[-–—]\s+(?:official audio|official music video|official video|lyric video|lyrics|audio)\s*$""", RegexOption.IGNORE_CASE)
+    private val productionSuffix = Regex("""\s+[-–—]\s+prod(?:uced)?\.?\s+by\s+.+$""", RegexOption.IGNORE_CASE)
+    private val combiningMarks = Regex("\\p{M}+")
+    private val apostrophes = Regex("['’]")
+    private val wordSeparators = Regex("[^\\p{L}\\p{N}]+")
 
     private fun cleanTitle(title: String): String = title
         .replace(AUDIO_EXTENSION, "")
         .replace(FEATURE_BRACKETS, "")
-        .replace(Regex("""\s*[\[(]\s*(?:official audio|official music video|official video|lyric video|lyrics|audio)\s*[\])]\s*$""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\s+[-–—]\s+(?:official audio|official music video|official video|lyric video|lyrics|audio)\s*$""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\s+[-–—]\s+prod(?:uced)?\.?\s+by\s+.+$""", RegexOption.IGNORE_CASE)) { match ->
+        .replace(officialBracketSuffix, "")
+        .replace(officialPlainSuffix, "")
+        .replace(productionSuffix) { match ->
             if (versionMarkers(match.value).isEmpty()) "" else match.value
         }
         .replace(FEATURE_SUFFIX, "")
@@ -1028,9 +1104,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun normalize(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFKD)
         .lowercase(Locale.ROOT)
-        .replace(Regex("\\p{M}+"), "")
-        .replace(Regex("['’]"), "")
-        .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+        .replace(combiningMarks, "")
+        .replace(apostrophes, "")
+        .replace(wordSeparators, " ")
         .trim()
 
     private suspend fun <T> tryProvider(block: suspend () -> T): T? = try {
