@@ -531,6 +531,41 @@ class ExtensionUnitTest {
     }
 
     @Test
+    fun spotifyPodcastSkipsMusicFeedButMusicFeedStillWorks() = runTest {
+        val musicFeed = emptyList<Shelf>().toFeed()
+        var calls = 0
+        val spotify = object : Provider() {
+            override suspend fun loadFeed(track: Track): Feed<Shelf>? {
+                calls++
+                check(!isPodcastTrack(track)) { "Spotify HTTP 400" }
+                return musicFeed
+            }
+        }
+        val client = combine(settings().apply {
+            putString(CombineExtension.KEY_METADATA_EXT, "spotify")
+        }, "spotify" to spotify, "audio" to Provider())
+        val episodes = listOf(
+            Track("spotify:episode:test", "Episode"),
+            Track("episode2", "Episode", type = Track.Type.Podcast),
+            track(id = "episode3").copy(album = Album("show", "Show", type = Album.Type.Show))
+        )
+        for (episode in episodes) assertNull(client.loadFeed(episode))
+        assertEquals(0, calls)
+        assertSame(musicFeed, client.loadFeed(track(id = "spotify:track:song")))
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun nonSpotifyPodcastFeedRemainsAvailable() = runTest {
+        val feed = emptyList<Shelf>().toFeed()
+        val meta = object : Provider() {
+            override suspend fun loadFeed(track: Track): Feed<Shelf>? = feed
+        }
+        val client = combine(settings(), "metadata" to meta, "audio" to Provider())
+        assertSame(feed, client.loadFeed(Track("episode", "Episode", type = Track.Type.Podcast)))
+    }
+
+    @Test
     fun disabledPodcastDoesNotInvokeMusicProviders() = runTest {
         val meta = Provider()
         val music = Provider()
@@ -1342,7 +1377,7 @@ class ExtensionUnitTest {
         } catch (_: IllegalArgumentException) { }
         client.getSettingItems()
         val report = config.getString("combine_diagnostic_report").orEmpty()
-        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.10-dev.1"))
+        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.10-dev.2"))
         assertTrue(report, report.contains("errors classified discovery not found"))
         assertTrue(report, report.contains("deferred search misses"))
         assertTrue(report, report.contains("search duplicate candidates skipped"))
