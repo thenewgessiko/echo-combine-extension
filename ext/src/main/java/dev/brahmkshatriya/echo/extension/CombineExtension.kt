@@ -215,7 +215,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.10-dev.1")
+            appendLine("Combine Diagnostic Report v1.0.10-dev.2")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -731,7 +731,17 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         })
     }
 
-    override suspend fun loadFeed(track: Track): Feed<Shelf>? = getMetadataExtension().client<TrackClient>().loadFeed(track)
+    override suspend fun loadFeed(track: Track): Feed<Shelf>? {
+        val provider = getMetadataExtension()
+        // Spotify's music-related feed invokes getTrack and the music recommender,
+        // which cannot handle episode URIs. A null feed is a supported response.
+        if (provider.id.equals("spotify", ignoreCase = true) && isPodcastTrack(track)) {
+            count("podcast spotify music feed skipped")
+            trace("podcast FEED_SKIPPED provider=spotify reason=music_only_endpoint")
+            return null
+        }
+        return provider.client<TrackClient>().loadFeed(track)
+    }
 
     // Register waiters before suspending so cancellation cannot orphan a lock.
     private suspend fun <T> coordinated(key: SearchKey, classic: Boolean, block: suspend () -> T): T {
