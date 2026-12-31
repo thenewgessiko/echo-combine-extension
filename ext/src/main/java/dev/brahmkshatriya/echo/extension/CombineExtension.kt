@@ -20,6 +20,7 @@ import dev.brahmkshatriya.echo.common.models.Album
 import dev.brahmkshatriya.echo.common.models.Artist
 import dev.brahmkshatriya.echo.common.models.EchoMediaItem
 import dev.brahmkshatriya.echo.common.models.Feed
+import dev.brahmkshatriya.echo.common.models.NetworkRequest
 import dev.brahmkshatriya.echo.common.models.Playlist
 import dev.brahmkshatriya.echo.common.models.Radio
 import dev.brahmkshatriya.echo.common.models.Shelf
@@ -61,6 +62,9 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         const val KEY_STREAM_EXT = "stream_extension"
         const val KEY_FIRST_AVAILABLE = "first_available"
         const val KEY_DIAGNOSTICS = "combine_diagnostics"
+        const val KEY_PODCAST = "combine_smart_podcast"
+        private const val PODCAST_ROUTE = "combine_podcast_route"
+        private const val PODCAST_URL = "combine_podcast_url"
         private const val STREAM_EXT_ID = "stream_ext_id"
         private const val ORIGINAL_STREAM = "combine_original_stream"
         private const val PROVIDER_STREAMS = "combine_provider_streams"
@@ -93,6 +97,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         var users = 0
     }
     private val searchGates = mutableMapOf<SearchKey, SearchGate>()
+    private val podcastResolver = PodcastResolver()
     private val metadataGate = Mutex()
     private var metadataCooldownUntil = 0L
 
@@ -210,7 +215,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     private fun freshDiagnosticReport(): String = synchronized(diagnosticEvents) {
         buildString {
-            appendLine("Combine Diagnostic Report v1.0.9")
+            appendLine("Combine Diagnostic Report v1.0.10-dev.1")
             appendLine("Recent significant errors (${significantErrors.size}/30)")
             significantErrors.forEach { appendLine(it) }
             appendLine("Session seconds: ${(System.currentTimeMillis() - sessionStarted) / 1000}")
@@ -333,6 +338,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             }
         }
 
+        settingsList.add(SettingSwitch(
+            Localization.text("Smart Podcast Support"), KEY_PODCAST,
+            Localization.text("Resolve podcast episodes from public RSS feeds independently of music providers."), true
+        ))
         settingsList.add(SettingCategory(developerLabel(), "combine_group_developer", developer))
         return settingsList
     }
@@ -442,6 +451,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     private suspend fun loadTrackInternal(track: Track, isDownload: Boolean): Track {
+        if (isPodcastTrack(track)) return loadPodcast(track, isDownload)
         val metaExt = getMetadataExtension()
         val metaClient = metaExt.client<TrackClient>()
         val metaStarted = System.nanoTime()
@@ -473,6 +483,54 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
         if (allStreamables.isEmpty() && diagnostics != null) throw IllegalStateException("Combine diagnostics:\n" + diagnostics.joinToString("\n").take(4000))
         return metaTrack.copy(streamables = allStreamables)
     }
+
+    internal open suspend fun resolvePodcast(track: Track): PodcastResolution? =
+        podcastResolver.resolve(track) { trace(it); count(it.substringBefore(" provider=").substringBefore(" candidates=")) }
+
+    private suspend fun loadPodcast(track: Track, isDownload: Boolean): Track = observe("podcast track") {
+        check(settings.getBoolean(KEY_PODCAST) != false) { "Combine: Smart Podcast Support is disabled." }
+        val provider = getMetadataExtension()
+        trace("podcast ROUTE provider=${provider.id}")
+        // An episode may be returned by a metadata client as an empty music placeholder.
+        val loaded = try {
+            observe("metadata ${provider.id}") {
+                loadMetadataGuarded(provider.id, provider.client<TrackClient>(), track, isDownload)
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            trace("podcast METADATA_FALLBACK")
+            track.copy(streamables = emptyList())
+        }
+        val valid = loaded.id == track.id && isPodcastTrack(loaded)
+        if (!valid) trace("podcast METADATA_PLACEHOLDER ignored=true")
+        // Preserve the original identity even when the metadata provider cannot load episodes.
+        val episode = if (valid) loaded else track
+        val streams = if (valid && loaded.servers.isNotEmpty()) loaded.servers else emptyList()
+        if (streams.isNotEmpty()) {
+            count("podcast native reuse")
+            trace("podcast NATIVE_REUSE provider=${provider.id}")
+            return@observe episode.copy(streamables = listOf(Streamable.server(
+                "combine-podcast-native:${track.id}", 1, provider.name,
+                mapOf(PODCAST_ROUTE to "native", STREAM_EXT_ID to provider.id,
+                    PROVIDER_STREAMS to Json.encodeToString(streams))
+            )))
+        }
+        val result = kotlinx.coroutines.withTimeoutOrNull(6000L) { resolvePodcast(episode) }
+        if (result == null) {
+            count("podcast unresolved")
+            trace("podcast RESULT found=false")
+            throw IllegalStateException("Combine: could not find a matching public podcast episode.")
+        }
+        count("podcast rss found")
+        trace("podcast RESULT found=true")
+        episode.copy(streamables = listOf(Streamable.server(
+            "combine-podcast-rss:${track.id}", 1, "Podcast RSS",
+            mapOf(PODCAST_ROUTE to "rss", STREAM_EXT_ID to "podcast_rss", PODCAST_URL to result.audioUrl)
+        )))
+    }
+
+    internal open suspend fun validatePodcastUrl(url: String) = PodcastResolver.validateAudioUrl(url)
 
     // Shared across Classic track loads, not used by Priority Mode.
     private val classicSearchSlots = Semaphore(4)
@@ -524,6 +582,24 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     private suspend fun loadMediaInternal(streamable: Streamable, isDownload: Boolean): Streamable.Media {
+        when (streamable.extras[PODCAST_ROUTE]) {
+            "rss" -> {
+                check(settings.getBoolean(KEY_PODCAST) != false) { "Combine: Smart Podcast Support is disabled." }
+                val url = requireNotNull(streamable.extras[PODCAST_URL])
+                validatePodcastUrl(url)
+                trace("podcast MEDIA provider=rss")
+                return Streamable.Media.Server(listOf(Streamable.Source.Http(
+                    NetworkRequest(url), title = "Podcast RSS"
+                )), false)
+            }
+            "native" -> {
+                check(settings.getBoolean(KEY_PODCAST) != false) { "Combine: Smart Podcast Support is disabled." }
+                val provider = getMetadataExtension()
+                require(provider.id == streamable.extras[STREAM_EXT_ID]) { "Podcast provider changed. Reload the episode." }
+                val streams = Json.decodeFromString<List<Streamable>>(requireNotNull(streamable.extras[PROVIDER_STREAMS]))
+                return loadProviderSources(provider, streams, isDownload)
+            }
+        }
         val extensions = getStreamExtensions()
         val index = extensions.indexOfFirst { it.id == streamable.extras[STREAM_EXT_ID] }
         require(index >= 0) { "Stream has no configured audio provider. Reload the track and check Combine settings." }
