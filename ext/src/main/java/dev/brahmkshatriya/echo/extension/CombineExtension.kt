@@ -78,6 +78,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     private lateinit var settings: Settings
     private val podcasts = PodcastCatalog()
     private fun podcastsEnabled() = settings.getBoolean("combine_podcasts_enabled") != false
+    private fun hideProviderPodcast(item: EchoMediaItem) = podcastsEnabled() && PodcastFeeds.isProviderPodcast(item)
+    private fun filterPodcastFeed(feed: Feed<Shelf>) = if (podcastsEnabled()) PodcastFeeds.filter(feed) else feed
     private val diagnosticEvents = ArrayDeque<String>()
     private val significantErrors = ArrayDeque<String>()
     private val diagnosticCounts = linkedMapOf<String, Long>()
@@ -341,7 +343,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
         settingsList.add(SettingCategory("Podcast", "combine_group_podcasts", listOf(
             SettingSwitch(Localization.text("RSS podcasts"), "combine_podcasts_enabled",
-                Localization.text("Show public RSS podcasts in Home, Search and Library. Music providers are unchanged."), true)
+                Localization.text("Use public RSS podcasts instead of metadata provider podcasts. Turn off to restore the original catalog. Music providers are unchanged."), true)
         )))
         settingsList.add(SettingCategory(developerLabel(), "combine_group_developer", developer))
         return settingsList
@@ -425,7 +427,8 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     override suspend fun loadHomeFeed(): Feed<Shelf> =
-        PodcastFeeds.merge(getMetadataExtension().client<HomeFeedClient>().loadHomeFeed(), podcastsEnabled(), home = true) {
+        PodcastFeeds.merge(getMetadataExtension().client<HomeFeedClient>().loadHomeFeed(), podcastsEnabled(),
+            home = true, homeExtra = { podcasts.episodeHomeShelves() }) {
             podcasts.homeShelves()
         }
 
@@ -437,8 +440,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
 
     override suspend fun loadSearchFeed(query: String): Feed<Shelf> {
         val base = getMetadataExtension().client<SearchFeedClient>().loadSearchFeed(query)
+        if (!podcastsEnabled()) return base
+        if (query.isBlank()) return PodcastFeeds.filter(base)
         val isUrl = query.trim().startsWith("http://") || query.trim().startsWith("https://")
-        return PodcastFeeds.merge(base, podcastsEnabled() && query.isNotBlank(), search = true, append = !isUrl) {
+        return PodcastFeeds.merge(base, enabled = true, search = true, append = !isUrl) {
             podcasts.searchShelves(query)
         }
     }
@@ -465,9 +470,10 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
             trace("podcast ROUTE provider=rss")
             return podcasts.loadTrack(track, isDownload)
         }
-        // Old queued Spotify episodes cannot use the music matching pipeline.
+        // A metadata-only episode is not a music recording. Do not send it to the song matcher.
         require(!PodcastFeeds.isProviderPodcast(track)) {
-            "Combine: search for this podcast in the RSS Podcast tab instead."
+            if (podcastsEnabled()) "Combine: search for this podcast in the RSS Podcast tab instead."
+            else "Combine: this is a metadata-provider podcast. Enable RSS podcasts for supported public episodes."
         }
         val metaExt = getMetadataExtension()
         val metaClient = metaExt.client<TrackClient>()
@@ -689,7 +695,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     override suspend fun loadFeed(track: Track): Feed<Shelf>? = when {
         PodcastCatalog.isEpisode(track) -> podcasts.loadFeed(track)
         PodcastFeeds.isProviderPodcast(track) -> null
-        else -> getMetadataExtension().client<TrackClient>().loadFeed(track)?.let(PodcastFeeds::filter)
+        else -> getMetadataExtension().client<TrackClient>().loadFeed(track)?.let(::filterPodcastFeed)
     }
 
     // Register waiters before suspending so cancellation cannot orphan a lock.
@@ -1534,31 +1540,31 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     override suspend fun loadAlbum(album: Album): Album =
-        if (PodcastFeeds.isProviderPodcast(album)) album else getMetadataExtension().client<AlbumClient>().loadAlbum(album)
+        if (hideProviderPodcast(album)) album else getMetadataExtension().client<AlbumClient>().loadAlbum(album)
     override suspend fun loadTracks(album: Album): Feed<Track>? =
-        if (PodcastFeeds.isProviderPodcast(album)) emptyList<Track>().toFeed() else getMetadataExtension().client<AlbumClient>().loadTracks(album)
+        if (hideProviderPodcast(album)) emptyList<Track>().toFeed() else getMetadataExtension().client<AlbumClient>().loadTracks(album)?.let { if (podcastsEnabled()) PodcastFeeds.filterTracks(it) else it }
     override suspend fun loadFeed(album: Album): Feed<Shelf>? =
-        if (PodcastFeeds.isProviderPodcast(album)) null else getMetadataExtension().client<AlbumClient>().loadFeed(album)?.let(PodcastFeeds::filter)
+        if (hideProviderPodcast(album)) null else getMetadataExtension().client<AlbumClient>().loadFeed(album)?.let(::filterPodcastFeed)
     override suspend fun loadArtist(artist: Artist): Artist =
         if (PodcastCatalog.isArtist(artist)) artist else getMetadataExtension().client<ArtistClient>().loadArtist(artist)
     override suspend fun loadFeed(artist: Artist): Feed<Shelf> =
-        if (PodcastCatalog.isArtist(artist)) emptyList<Shelf>().toFeed() else PodcastFeeds.filter(getMetadataExtension().client<ArtistClient>().loadFeed(artist))
+        if (PodcastCatalog.isArtist(artist)) emptyList<Shelf>().toFeed() else filterPodcastFeed(getMetadataExtension().client<ArtistClient>().loadFeed(artist))
     override suspend fun loadPlaylist(playlist: Playlist): Playlist = when {
         PodcastCatalog.isPlaylist(playlist) -> podcasts.loadPlaylist(playlist)
-        PodcastFeeds.isProviderPodcast(playlist) -> playlist
+        hideProviderPodcast(playlist) -> playlist
         else -> getMetadataExtension().client<PlaylistClient>().loadPlaylist(playlist)
     }
     override suspend fun loadTracks(playlist: Playlist): Feed<Track> = when {
         PodcastCatalog.isPlaylist(playlist) -> podcasts.loadTracks(playlist)
-        PodcastFeeds.isProviderPodcast(playlist) -> emptyList<Track>().toFeed()
-        else -> getMetadataExtension().client<PlaylistClient>().loadTracks(playlist)
+        hideProviderPodcast(playlist) -> emptyList<Track>().toFeed()
+        else -> getMetadataExtension().client<PlaylistClient>().loadTracks(playlist).let { if (podcastsEnabled()) PodcastFeeds.filterTracks(it) else it }
     }
     override suspend fun loadFeed(playlist: Playlist): Feed<Shelf>? =
-        if (PodcastCatalog.isPlaylist(playlist) || PodcastFeeds.isProviderPodcast(playlist)) null
-        else getMetadataExtension().client<PlaylistClient>().loadFeed(playlist)?.let(PodcastFeeds::filter)
+        if (PodcastCatalog.isPlaylist(playlist) || hideProviderPodcast(playlist)) null
+        else getMetadataExtension().client<PlaylistClient>().loadFeed(playlist)?.let(::filterPodcastFeed)
 
     override suspend fun listEditablePlaylists(track: Track?): List<Pair<Playlist, Boolean>> =
-        if (track != null && PodcastFeeds.isProviderPodcast(track)) emptyList()
+        if (track != null && (PodcastCatalog.isEpisode(track) || hideProviderPodcast(track))) emptyList()
         else getMetadataExtension().clientOrNull<PlaylistEditClient>()?.listEditablePlaylists(track) ?: emptyList()
     override suspend fun createPlaylist(title: String, description: String?): Playlist = getMetadataExtension().clientOrNull<PlaylistEditClient>()?.createPlaylist(title, description) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun addTracksToPlaylist(playlist: Playlist, tracks: List<Track>, index: Int, new: List<Track>) =
@@ -1579,49 +1585,49 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     override suspend fun isItemSaved(item: EchoMediaItem): Boolean = when {
         item is Track && PodcastCatalog.isEpisode(item) -> podcasts.isFavorite(item)
         PodcastCatalog.isShow(item) -> podcasts.isFollowing(item)
-        PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item) -> false
+        PodcastCatalog.isItem(item) || hideProviderPodcast(item) -> false
         else -> getMetadataExtension().clientOrNull<SaveClient>()?.isItemSaved(item) ?: false
     }
     override suspend fun saveToLibrary(item: EchoMediaItem, shouldSave: Boolean) = when {
         item is Track && PodcastCatalog.isEpisode(item) -> podcasts.saveEpisode(item, shouldSave)
         PodcastCatalog.isShow(item) -> podcasts.followItem(item, shouldSave)
-        PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item) -> throw Exception(Localization.text("Not supported"))
+        PodcastCatalog.isItem(item) || hideProviderPodcast(item) -> throw Exception(Localization.text("Not supported"))
         else -> getMetadataExtension().clientOrNull<SaveClient>()?.saveToLibrary(item, shouldSave) ?: throw Exception(Localization.text("Not supported"))
     }
     override suspend fun isItemLiked(item: EchoMediaItem): Boolean = when {
         item is Track && PodcastCatalog.isEpisode(item) -> podcasts.isFavorite(item)
-        PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item) -> false
+        PodcastCatalog.isItem(item) || hideProviderPodcast(item) -> false
         else -> getMetadataExtension().clientOrNull<LikeClient>()?.isItemLiked(item) ?: false
     }
     override suspend fun likeItem(item: EchoMediaItem, shouldLike: Boolean) = when {
         item is Track && PodcastCatalog.isEpisode(item) -> podcasts.saveEpisode(item, shouldLike)
-        PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item) -> throw Exception(Localization.text("Not supported"))
+        PodcastCatalog.isItem(item) || hideProviderPodcast(item) -> throw Exception(Localization.text("Not supported"))
         else -> getMetadataExtension().clientOrNull<LikeClient>()?.likeItem(item, shouldLike) ?: throw Exception(Localization.text("Not supported"))
     }
     override suspend fun onShare(item: EchoMediaItem): String =
-        if (PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item)) throw Exception(Localization.text("Not supported"))
+        if (PodcastCatalog.isItem(item) || hideProviderPodcast(item)) throw Exception(Localization.text("Not supported"))
         else getMetadataExtension().clientOrNull<ShareClient>()?.onShare(item) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun isFollowing(item: EchoMediaItem): Boolean = when {
         PodcastCatalog.isShow(item) -> podcasts.isFollowing(item)
-        PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item) -> false
+        PodcastCatalog.isItem(item) || hideProviderPodcast(item) -> false
         else -> getMetadataExtension().clientOrNull<FollowClient>()?.isFollowing(item) ?: false
     }
     override suspend fun followItem(item: EchoMediaItem, shouldFollow: Boolean) = when {
         PodcastCatalog.isShow(item) -> podcasts.followItem(item, shouldFollow)
-        PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item) -> throw Exception(Localization.text("Not supported"))
+        PodcastCatalog.isItem(item) || hideProviderPodcast(item) -> throw Exception(Localization.text("Not supported"))
         else -> getMetadataExtension().clientOrNull<FollowClient>()?.followItem(item, shouldFollow) ?: throw Exception(Localization.text("Not supported"))
     }
     override suspend fun getFollowersCount(item: EchoMediaItem): Long? =
-        if (PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item)) null
+        if (PodcastCatalog.isItem(item) || hideProviderPodcast(item)) null
         else getMetadataExtension().clientOrNull<FollowClient>()?.getFollowersCount(item)
     override suspend fun isItemHidden(item: EchoMediaItem): Boolean =
-        if (PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item)) false
+        if (PodcastCatalog.isItem(item) || hideProviderPodcast(item)) false
         else getMetadataExtension().clientOrNull<HideClient>()?.isItemHidden(item) ?: false
     override suspend fun hideItem(item: EchoMediaItem, shouldHide: Boolean) =
-        if (PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item)) throw Exception(Localization.text("Not supported"))
+        if (PodcastCatalog.isItem(item) || hideProviderPodcast(item)) throw Exception(Localization.text("Not supported"))
         else getMetadataExtension().clientOrNull<HideClient>()?.hideItem(item, shouldHide) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun radio(item: EchoMediaItem, context: EchoMediaItem?): Radio =
-        if (PodcastCatalog.isItem(item) || PodcastFeeds.isProviderPodcast(item)) throw Exception(Localization.text("Not supported"))
+        if (PodcastCatalog.isItem(item) || hideProviderPodcast(item)) throw Exception(Localization.text("Not supported"))
         else getMetadataExtension().clientOrNull<RadioClient>()?.radio(item, context) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun loadRadio(radio: Radio): Radio = getMetadataExtension().clientOrNull<RadioClient>()?.loadRadio(radio) ?: throw Exception(Localization.text("Not supported"))
     override suspend fun loadTracks(radio: Radio): Feed<Track> = getMetadataExtension().clientOrNull<RadioClient>()?.loadTracks(radio) ?: throw Exception(Localization.text("Not supported"))
