@@ -8,6 +8,8 @@ import dev.brahmkshatriya.echo.common.models.Feed.Companion.toFeedData
 import dev.brahmkshatriya.echo.extension.podcast.PodcastCatalog
 import dev.brahmkshatriya.echo.extension.podcast.PodcastFeeds
 import dev.brahmkshatriya.echo.extension.podcast.RssFeed
+import dev.brahmkshatriya.echo.extension.podcast.Show
+import dev.brahmkshatriya.echo.extension.podcast.Episode
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -186,7 +188,9 @@ class PodcastIntegrationTest {
         assertEquals(listOf("music"), requestedTabs)
         assertEquals(1, rssCalls)
         val disabled = PodcastFeeds.merge(base, enabled = false, home = true) { error("RSS disabled") }
-        assertEquals(listOf("all", "music", "new"), disabled.tabs.map { it.id })
+        assertSame(base, disabled)
+        assertEquals(listOf("all", "music", "podcasts", "new"), disabled.tabs.map { it.id })
+        assertEquals(listOf(song, oldEpisode), disabled.getPagedData(oldPodcast).pagedData.loadAll())
     }
 
     @Test
@@ -199,5 +203,74 @@ class PodcastIntegrationTest {
         assertEquals(PodcastFeeds.HOME_TAB, wrapped.tabs.last().id)
         assertEquals(listOf(song, rss), wrapped.getPagedData(wrapped.tabs.first()).pagedData.loadAll())
         assertEquals(listOf(rss), wrapped.getPagedData(wrapped.tabs.last()).pagedData.loadAll())
+    }
+
+    @Test
+    fun dedicatedPodcastHomeProducesNativeVerticalEpisodeRowsBeforeShowShelves() = runTest {
+        val catalog = PodcastCatalog()
+        val shows = (1..10).map { i ->
+            Show("https://publisher$i.example/rss", "Show $i", "Publisher",
+                "https://publisher$i.example/cover.jpg", "")
+        }
+        val requests = mutableListOf<String>()
+        val rows = catalog.buildEpisodeHome(listOf(shows.first()), shows) { url ->
+            requests += url
+            if (url == shows[1].feedUrl) error("Unavailable feed")
+            val show = shows.single { it.feedUrl == url }
+            val episode = Episode(PodcastCatalog.EPISODE_PREFIX + show.title, "Latest " + show.title,
+                audio, "audio/mpeg", 120000, "", "", "")
+            show to listOf(episode, episode.copy(id = episode.id + "older", title = "Older episode"))
+        }
+        assertEquals(8, requests.distinct().size)
+        val tracks = rows.takeWhile { it is Shelf.Item }.map { (it as Shelf.Item).media as Track }
+        assertEquals(7, tracks.size)
+        assertEquals("Latest Show 1", tracks.first().title)
+        assertEquals("02:00", tracks.first().subtitle)
+        assertTrue(tracks.all { it.type == Track.Type.Podcast && it.cover != null })
+        assertTrue(tracks.all { PodcastCatalog.isEpisode(it) && PodcastCatalog.isStream(it.servers.single()) })
+        assertTrue(rows.drop(tracks.size).all { it is Shelf.Lists.Items })
+    }
+
+    @Test
+    fun dedicatedHomeOnlyLoadsEpisodesWhenPodcastTabIsSelected() = runTest {
+        val all = Tab("all", "All")
+        val music = Tab("music", "Music")
+        val podcast = Tab("podcasts", "Podcasts")
+        val song = Shelf.Item(Track("spotify:track:song", "Song"))
+        val show = Shelf.Item(Playlist(RssFeed.showId(feed), "Show", false))
+        val row = Shelf.Item(episode())
+        var episodesLoaded = 0
+        var chartsLoaded = 0
+        val base = Feed(listOf(all, music, podcast)) { listOf<Shelf>(song).toFeedData() }
+        val wrapped = PodcastFeeds.merge(base, enabled = true, home = true,
+            homeExtra = { episodesLoaded++; listOf(row) }) {
+            chartsLoaded++
+            listOf(show)
+        }
+        assertEquals(listOf(song, show), wrapped.getPagedData(all).pagedData.loadAll())
+        assertEquals(listOf(song), wrapped.getPagedData(music).pagedData.loadAll())
+        assertEquals(0, episodesLoaded)
+        assertEquals(1, chartsLoaded)
+        val data = wrapped.getPagedData(wrapped.tabs.single { it.id == PodcastFeeds.HOME_TAB })
+        assertEquals(Feed.Buttons.EMPTY, data.buttons)
+        assertEquals(listOf(row), data.pagedData.loadAll())
+        assertEquals(1, episodesLoaded)
+        assertEquals(1, chartsLoaded)
+    }
+
+    @Test
+    fun disabledRssRestoresOriginalSearchAndLibraryWithoutLoadingRss() = runTest {
+        val originalEpisode = Shelf.Item(Track("spotify:episode:test", "Native episode", type = Track.Type.Podcast))
+        val providerShow = Shelf.Item(Album("spotify:show:original", "Native show", type = Album.Type.Show))
+        val original = Feed(listOf(Tab("all", "All"), Tab("podcasts", "Podcasts"))) {
+            listOf<Shelf>(originalEpisode, providerShow).toFeedData()
+        }
+        for (search in listOf(false, true)) {
+            val result = PodcastFeeds.merge(original, enabled = false, search = search) {
+                error("Disabled RSS must never load")
+            }
+            assertSame(original, result)
+            assertEquals(listOf(originalEpisode, providerShow), result.getPagedData(result.tabs.last()).pagedData.loadAll())
+        }
     }
 }
