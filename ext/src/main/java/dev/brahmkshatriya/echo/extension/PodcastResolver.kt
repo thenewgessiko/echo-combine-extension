@@ -53,9 +53,12 @@ internal class PodcastResolver(
         val tried = linkedSetOf<String>()
         suspend fun inspect(feed: String): PodcastResolution? {
             if (!safeHttps(feed) || !tried.add(feed)) return null
-            return attempt {
+            trace("podcast FEED_START provider=rss")
+            return attempt({ err ->
+                trace("podcast FEED_ERROR provider=rss type=${err.javaClass.simpleName}")
+            }) {
                 val bytes = request(feed, 4_000_000)
-                val result = parseEpisode(bytes, show, track.title, track.duration)
+                val result = parseEpisode(bytes, show, track.title, track.duration, trace)
                 if (result != null) {
                     synchronized(feeds) {
                         feeds[key] = CachedFeed(feed, now())
@@ -74,7 +77,9 @@ internal class PodcastResolver(
         for (region in listOf(country, "US").distinct()) {
             val url = "https://itunes.apple.com/search?media=podcast&entity=podcast&limit=12&country=$region&term=" +
                 URLEncoder.encode(show, StandardCharsets.UTF_8.name())
-            val candidates = attempt { directoryFeeds(request(url, 512_000), show) }.orEmpty()
+            val candidates = attempt({ err ->
+                trace("podcast DIRECTORY_ERROR provider=apple type=${err.javaClass.simpleName}")
+            }) { directoryFeeds(request(url, 512_000), show) }.orEmpty()
             trace("podcast DIRECTORY_RESULT provider=apple candidates=${candidates.size}")
             for (feed in candidates.take(3)) {
                 inspect(feed)?.let { return it }
@@ -83,12 +88,13 @@ internal class PodcastResolver(
         return null
     }
 
-    private suspend fun <T> attempt(block: suspend () -> T): T? = try {
+    private suspend fun <T> attempt(onFailure: (Exception) -> Unit, block: suspend () -> T): T? = try {
         block()
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: Exception) {
+    } catch (error: Exception) {
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        onFailure(error)
         null
     }
 
@@ -120,9 +126,20 @@ internal class PodcastResolver(
             return nums.fold(0L) { total, n -> total * 60 + n }.times(1000)
         }
 
-        internal fun parseEpisode(bytes: ByteArray, show: String, title: String, duration: Long?): PodcastResolution? {
+        // Longer podcast episodes may differ across platforms due to inserted ads.
+        // Keep the 30s floor, allow 2.5% for long episodes, and cap at 3 minutes.
+        internal fun durationTolerance(duration: Long): Long =
+            (duration / 40L).coerceIn(30_000L, 180_000L)
+
+        internal fun parseEpisode(
+            bytes: ByteArray, show: String, title: String, duration: Long?,
+            trace: (String) -> Unit = {}
+        ): PodcastResolution? {
             // Reject DTDs up front and disallow external entity resolution on all runtimes.
-            if (bytes.size > 4_000_000 || bytes.toString(Charsets.UTF_8).replace("\u0000", "").contains("<!DOCTYPE", true)) return null
+            if (bytes.size > 4_000_000 || bytes.toString(Charsets.UTF_8).replace("\u0000", "").contains("<!DOCTYPE", true)) {
+                trace("podcast FEED_REJECT provider=rss reason=unsafe_or_large")
+                return null
+            }
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = false
                 isExpandEntityReferences = false
@@ -137,17 +154,44 @@ internal class PodcastResolver(
             builder.setEntityResolver { _, _ -> throw SAXException("External entities disabled") }
             val doc = builder.parse(ByteArrayInputStream(bytes))
             val channel = doc.documentElement.takeIf { it.tagName.equals("rss", true) }
-                ?.children("channel")?.singleOrNull() ?: return null
-            if (normalize(channel.value("title")) != normalize(show)) return null
-            val matches = channel.children("item").filter { normalize(it.value("title")) == normalize(title) }
-                .mapNotNull { item ->
-                    val actual = parseDuration(item.value("duration"))
-                    // Podcasts may have dynamic advertising; do not accept a materially different length.
-                    if (duration != null && duration > 0 && (actual == null || abs(actual - duration) > 30_000)) return@mapNotNull null
-                    item.children("enclosure").firstOrNull {
-                        it.getAttribute("type").startsWith("audio/", true) && safeHttps(it.getAttribute("url"))
-                    }?.getAttribute("url")
-                }.distinct()
+                ?.children("channel")?.singleOrNull()
+            if (channel == null) {
+                trace("podcast FEED_REJECT provider=rss reason=not_rss")
+                return null
+            }
+            if (normalize(channel.value("title")) != normalize(show)) {
+                trace("podcast FEED_REJECT provider=rss reason=show_title")
+                return null
+            }
+            val items = channel.children("item")
+            val titleMatches = items.filter { normalize(it.value("title")) == normalize(title) }
+            trace("podcast FEED_MATCH provider=rss items=${items.size} exactTitles=${titleMatches.size}")
+            if (titleMatches.isEmpty()) {
+                trace("podcast FEED_REJECT provider=rss reason=episode_title")
+                return null
+            }
+            val matches = titleMatches.mapNotNull { item ->
+                val actual = parseDuration(item.value("duration"))
+                if (duration != null && duration > 0) {
+                    if (actual == null) {
+                        trace("podcast FEED_REJECT provider=rss reason=duration_missing")
+                        return@mapNotNull null
+                    }
+                    val delta = abs(actual - duration)
+                    val tolerance = durationTolerance(duration)
+                    trace("podcast DURATION provider=rss deltaMs=$delta toleranceMs=$tolerance accepted=${delta <= tolerance}")
+                    if (delta > tolerance) {
+                        trace("podcast FEED_REJECT provider=rss reason=duration")
+                        return@mapNotNull null
+                    }
+                }
+                val enclosure = item.children("enclosure").firstOrNull {
+                    it.getAttribute("type").startsWith("audio/", true) && safeHttps(it.getAttribute("url"))
+                }?.getAttribute("url")
+                if (enclosure == null) trace("podcast FEED_REJECT provider=rss reason=no_public_audio")
+                enclosure
+            }.distinct()
+            if (matches.size > 1) trace("podcast FEED_REJECT provider=rss reason=ambiguous_episode")
             return matches.singleOrNull()?.let(::PodcastResolution)
         }
 
