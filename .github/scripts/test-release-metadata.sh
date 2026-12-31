@@ -14,8 +14,8 @@ for branch in main nightly; do
   grep -Fxq "COMMIT_SHA=$sha" "$env_file"
   grep -Fq "Commit: \`$sha\`" "$tmp/release-notes.txt"
   if [[ "$branch" == main ]]; then
-    grep -Fxq "VERSION=v1.0.9" "$env_file"
-    grep -Fxq "APP_PATH=app/build/echo_combine-v1.0.9.eapk" "$env_file"
+    grep -Fxq "VERSION=v1.0.10" "$env_file"
+    grep -Fxq "APP_PATH=app/build/echo_combine-v1.0.10.eapk" "$env_file"
     grep -Fxq 'EXT_NAME=Combine Extension' "$env_file"
     grep -Fxq "$(grep '^extUpdateUrl=' gradle.properties | sed 's/^extUpdateUrl=/UPDATE_URL=/')" "$env_file"
   else
@@ -34,3 +34,4 @@ if BUILD_BRANCH=unexpected GITHUB_ENV="$tmp/invalid.env" RUNNER_TEMP="$tmp" \
 fi
 grep -Fq 'Unsupported release branch' "$tmp/error.txt"
 echo 'PASS: unexpected branches rejected'
+
