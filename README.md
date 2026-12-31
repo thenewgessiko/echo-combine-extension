@@ -31,6 +31,19 @@ Combine supports up to **10 stream providers + 1 metadata provider**, for a tota
 - Optional **Diagnostic Mode (DEV)** with timing information and copyable reports.
 - Multilingual localization with 13 supported languages and automatic language detection.
 
+## Public RSS podcasts (v1.0.10)
+
+Combine includes a self-contained podcast catalog adapted from [Nalivy Podcast by @kekkox88](https://github.com/kekkox88/echo-nalivy-podcast) (MIT). Thanks to kekkox88 for the implementation and advice on filtering unsupported Spotify episodes.
+
+- Search for shows in the **Podcast** tab (Apple/iTunes directory), or enter a public HTTPS RSS/Atom feed URL in that tab.
+- Follow shows and save episodes locally. The Podcast Home tab shows playable recent episodes in native vertical rows, followed by show shelves. Neptune renders the spotlight from the first available episode with cover art.
+- Episodes use the publisher's public audio enclosure. They do not use music provider matching, the priority chain, or Spotify metadata calls.
+- With **RSS podcasts** enabled (default), metadata-provider podcast items and episode/show filters are replaced by the independent RSS catalog in Home, Search and Library. Existing music settings and playlists are preserved.
+- Turn **RSS podcasts** off to restore the selected metadata provider's original catalog, including its native Podcast tab. Native episode playback is not supplied by Combine's music matching; use RSS for supported public episodes. Saved RSS shows and episodes are retained when switching modes.
+- Spotify-only or otherwise restricted episodes without a supported public HTTPS feed cannot be played. RSS follow/favorites are local to Combine and are not synced to Spotify.
+
+See [third-party notices](THIRD_PARTY_NOTICES.md).
+
 ## How it works
 
 ```text
@@ -249,7 +262,7 @@ Local debug builds use Android's debug signing configuration. Signing keys can d
 | [`test.yml`](.github/workflows/test.yml) — **tests** | Manual run | Additional checks and extension JAR build. |
 | [`autoassign.yml`](.github/workflows/autoassign.yml) | New/reopened issues and pull requests | Assign unassigned items according to repository configuration. |
 
-**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.9`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
+**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.10`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
 
 ## Credits
 
