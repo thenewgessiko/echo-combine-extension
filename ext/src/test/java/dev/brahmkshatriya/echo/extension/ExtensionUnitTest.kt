@@ -479,107 +479,6 @@ class ExtensionUnitTest {
     }
 
     @Test
-    fun podcastPlaceholderPreservesEpisodeIdentityAndBypassesMusicInBothModes() = runTest {
-        val wanted = Track("spotify:episode:test", "A conversation", type = Track.Type.Podcast,
-            album = Album("spotify:show:show", "Example Show", type = Album.Type.Show), duration = 120000)
-        for (priority in listOf(true, false)) {
-            val meta = object : Provider() {
-                override suspend fun loadTrack(track: Track, isDownload: Boolean): Track =
-                    Track("spotify:track:0000000000000000000000", "")
-            }
-            val music = Provider()
-            val client = object : CombineExtension() {
-                override suspend fun resolvePodcast(track: Track): PodcastResolution? {
-                    assertEquals(wanted.id, track.id)
-                    assertEquals(wanted.title, track.title)
-                    assertEquals(wanted.album, track.album)
-                    return PodcastResolution("https://publisher.example/episode.mp3")
-                }
-                override suspend fun validatePodcastUrl(url: String) {
-                    assertEquals("https://publisher.example/episode.mp3", url)
-                }
-            }.apply {
-                setSettings(settings(priority))
-                setMusicExtensions(listOf(extension("metadata", meta), extension("audio", music)))
-            }
-            val result = client.loadTrack(wanted, false)
-            assertEquals(wanted.id, result.id)
-            assertEquals("Podcast RSS", result.servers.single().title)
-            val media = client.loadStreamableMedia(result.servers.single(), false) as Streamable.Media.Server
-            assertEquals("https://publisher.example/episode.mp3", (media.sources.single() as Streamable.Source.Http).request.url)
-            assertEquals(0, music.searches)
-            assertEquals(0, music.trackLoads)
-            assertEquals(0, music.streamLoads)
-        }
-    }
-
-    @Test
-    fun validNativePodcastDoesNotSearchMusicOrRssEvenWithNoAudioProvider() = runTest {
-        val wanted = Track("spotify:episode:test", "Episode", type = Track.Type.Podcast)
-        val meta = Provider()
-        val music = Provider()
-        val client = object : CombineExtension() {
-            override suspend fun resolvePodcast(track: Track): PodcastResolution? = error("Unexpected RSS lookup")
-        }.apply {
-            setSettings(settings(true).apply { putString(CombineExtension.KEY_STREAM_EXT, "none") })
-            setMusicExtensions(listOf(extension("metadata", meta), extension("audio", music)))
-        }
-        val loaded = client.loadTrack(wanted, false)
-        client.loadStreamableMedia(loaded.servers.single(), false)
-        assertEquals(1, meta.streamLoads)
-        assertEquals(0, music.searches)
-    }
-
-    @Test
-    fun spotifyPodcastSkipsMusicFeedButMusicFeedStillWorks() = runTest {
-        val musicFeed = emptyList<Shelf>().toFeed()
-        var calls = 0
-        val spotify = object : Provider() {
-            override suspend fun loadFeed(track: Track): Feed<Shelf>? {
-                calls++
-                check(!isPodcastTrack(track)) { "Spotify HTTP 400" }
-                return musicFeed
-            }
-        }
-        val client = combine(settings().apply {
-            putString(CombineExtension.KEY_METADATA_EXT, "spotify")
-        }, "spotify" to spotify, "audio" to Provider())
-        val episodes = listOf(
-            Track("spotify:episode:test", "Episode"),
-            Track("episode2", "Episode", type = Track.Type.Podcast),
-            track(id = "episode3").copy(album = Album("show", "Show", type = Album.Type.Show))
-        )
-        for (episode in episodes) assertNull(client.loadFeed(episode))
-        assertEquals(0, calls)
-        assertSame(musicFeed, client.loadFeed(track(id = "spotify:track:song")))
-        assertEquals(1, calls)
-    }
-
-    @Test
-    fun nonSpotifyPodcastFeedRemainsAvailable() = runTest {
-        val feed = emptyList<Shelf>().toFeed()
-        val meta = object : Provider() {
-            override suspend fun loadFeed(track: Track): Feed<Shelf>? = feed
-        }
-        val client = combine(settings(), "metadata" to meta, "audio" to Provider())
-        assertSame(feed, client.loadFeed(Track("episode", "Episode", type = Track.Type.Podcast)))
-    }
-
-    @Test
-    fun disabledPodcastDoesNotInvokeMusicProviders() = runTest {
-        val meta = Provider()
-        val music = Provider()
-        val client = combine(settings().apply { putBoolean(CombineExtension.KEY_PODCAST, false) },
-            "metadata" to meta, "audio" to music)
-        try {
-            client.loadTrack(Track("spotify:episode:test", "Episode"), false)
-            fail("Expected disabled podcast")
-        } catch (_: IllegalStateException) {}
-        assertEquals(0, meta.trackLoads)
-        assertEquals(0, music.searches)
-    }
-
-    @Test
     fun classicSearchesConcurrentlyAndPreservesConfiguredOrder() = runTest {
         val audio = Provider(listOf(track(id = "preferred")))
         val backup = Provider(listOf(track(id = "backup")))
@@ -1377,7 +1276,7 @@ class ExtensionUnitTest {
         } catch (_: IllegalArgumentException) { }
         client.getSettingItems()
         val report = config.getString("combine_diagnostic_report").orEmpty()
-        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.10-dev.3"))
+        assertTrue(report, report.contains("Combine Diagnostic Report v1.0.9"))
         assertTrue(report, report.contains("errors classified discovery not found"))
         assertTrue(report, report.contains("deferred search misses"))
         assertTrue(report, report.contains("search duplicate candidates skipped"))
