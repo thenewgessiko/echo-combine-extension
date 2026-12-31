@@ -15,6 +15,7 @@ import java.util.Locale
 /** Podcast-only boundary. It does not change song scoring, provider order or caching. */
 internal object PodcastFeeds {
     const val SEARCH_TAB = "combine_podcast_search"
+    const val HOME_TAB = "combine_podcast_home"
     private const val ALL_TAB = "combine_podcast_all"
     private val podcastTabs = setOf("podcast", "podcasts", "episode", "episodes", "episodio", "episodi", "show", "shows")
     private val mainTabs = setOf("", "all", "top")
@@ -80,24 +81,35 @@ internal object PodcastFeeds {
 
     /**
      * Append a lazy RSS page after metadata, never before the musical first page.
-     * The dedicated search tab accesses RSS immediately without invoking a metadata page.
+     * The dedicated Home and Search tabs access RSS immediately without invoking a metadata page.
      */
     fun merge(
         base: Feed<Shelf>,
         enabled: Boolean,
         search: Boolean = false,
         append: Boolean = true,
+        home: Boolean = false,
         extra: suspend () -> List<Shelf>
     ): Feed<Shelf> {
         val music = filter(base)
         if (!enabled) return music
         val main = music.notSortTabs.firstOrNull { it.id.lowercase(Locale.ROOT) in mainTabs }
             ?: music.notSortTabs.firstOrNull()
-        val addAllTab = search && main == null
-        val tabs = if (search) {
-            (if (addAllTab) listOf(Tab(ALL_TAB, if (Locale.getDefault().language == "it") "Tutti" else "All")) + music.tabs
-                else music.tabs) + Tab(SEARCH_TAB, "Podcast")
-        } else music.tabs
+        val addAllTab = (search || home) && main == null
+        val visibleTabs = if (addAllTab)
+            listOf(Tab(ALL_TAB, if (Locale.getDefault().language == "it") "Tutti" else "All")) + music.tabs
+        else music.tabs
+        val tabs = when {
+            search -> visibleTabs + Tab(SEARCH_TAB, "Podcast")
+            home -> {
+                // Replace the metadata provider's Podcast tab in-place, without exposing its episodes.
+                val originalIndex = base.tabs.indexOfFirst(::podcastTab)
+                val insertionIndex = if (originalIndex < 0) visibleTabs.size
+                    else base.tabs.take(originalIndex).count { !podcastTab(it) } + if (addAllTab) 1 else 0
+                visibleTabs.toMutableList().apply { add(insertionIndex, Tab(HOME_TAB, "Podcast")) }
+            }
+            else -> visibleTabs
+        }
         suspend fun extras(): List<Shelf> = try {
             extra()
         } catch (e: CancellationException) {
@@ -106,7 +118,7 @@ internal object PodcastFeeds {
             emptyList()
         }
         return Feed(tabs) { tab ->
-            if (tab?.id == SEARCH_TAB) {
+            if ((search && tab?.id == SEARCH_TAB) || (home && tab?.id == HOME_TAB)) {
                 return@Feed PagedData.Single<Shelf> { extras() }.toFeedData()
             }
             val effective = if (tab?.id == ALL_TAB) null else tab
