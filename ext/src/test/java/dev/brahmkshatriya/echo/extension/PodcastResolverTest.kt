@@ -26,6 +26,43 @@ class PodcastResolverTest {
     }
 
     @Test
+    fun longEpisodesAllowBoundedAdvertisingDurationDifferences() {
+        val duration = 7_234_000L // 2h 00m 34s
+        val trace = mutableListOf<String>()
+        val matched = PodcastResolver.parseEpisode(
+            feed(item(duration = "2:02:00")).toByteArray(), "Example Show", "A conversation", duration
+        ) { trace.add(it) }
+        assertNotNull(matched)
+        assertTrue(trace.any { it.contains("deltaMs=86000") && it.contains("accepted=true") })
+        assertEquals(180_000L, PodcastResolver.durationTolerance(duration))
+        assertEquals(30_000L, PodcastResolver.durationTolerance(120_000L))
+        assertEquals(45_000L, PodcastResolver.durationTolerance(1_800_000L))
+        // A materially different recording and shorter episodes still fail.
+        assertNull(PodcastResolver.parseEpisode(feed(item(duration = "2:04:00")).toByteArray(),
+            "Example Show", "A conversation", duration))
+        assertNull(PodcastResolver.parseEpisode(feed(item(duration = "2:31")).toByteArray(),
+            "Example Show", "A conversation", 120_000L))
+        assertNull(PodcastResolver.parseEpisode(feed(item(title = "Other episode", duration = "2:02:00")).toByteArray(),
+            "Example Show", "A conversation", duration))
+        assertNull(PodcastResolver.parseEpisode(feed(item(duration = "2:02:00") +
+            item(duration = "2:01:00", url = "https://publisher.example/other.mp3")).toByteArray(),
+            "Example Show", "A conversation", duration))
+    }
+
+    @Test
+    fun diagnosticTraceDistinguishesDurationAndMissingTitlesWithoutExposingUrls() {
+        val trace = mutableListOf<String>()
+        assertNull(PodcastResolver.parseEpisode(feed(item(duration = "0:20")).toByteArray(),
+            "Example Show", "A conversation", 120_000L) { trace.add(it) })
+        assertTrue(trace.any { it.contains("reason=duration") })
+        trace.clear()
+        assertNull(PodcastResolver.parseEpisode(feed(item()).toByteArray(),
+            "Example Show", "Other title", 120_000L) { trace.add(it) })
+        assertTrue(trace.any { it.contains("reason=episode_title") })
+        assertTrue(trace.none { it.contains("publisher.example") })
+    }
+
+    @Test
     fun rejectsDtdWithoutReadingExternalEntity() {
         val xml = """<!DOCTYPE rss [<!ENTITY x SYSTEM "file:///etc/passwd">]>""" + feed(item())
         assertNull(PodcastResolver.parseEpisode(xml.toByteArray(), "Example Show", "A conversation", 120000L))
