@@ -92,8 +92,9 @@ internal object PodcastFeeds {
         homeExtra: (suspend () -> List<Shelf>)? = null,
         extra: suspend () -> List<Shelf>
     ): Feed<Shelf> {
+        // OFF restores the metadata provider's feed verbatim, including its native tabs.
+        if (!enabled) return base
         val music = filter(base)
-        if (!enabled) return music
         val main = music.notSortTabs.firstOrNull { it.id.lowercase(Locale.ROOT) in mainTabs }
             ?: music.notSortTabs.firstOrNull()
         val addAllTab = (search || home) && main == null
