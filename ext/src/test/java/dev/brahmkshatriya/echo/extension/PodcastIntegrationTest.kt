@@ -156,4 +156,48 @@ class PodcastIntegrationTest {
         val dedicated = wrapped.getPagedData(wrapped.tabs.last()).pagedData.loadAll()
         assertEquals(listOf(rss), dedicated)
     }
+
+    @Test
+    fun homeReplacesSpotifyPodcastTabInPlaceAndUsesOnlyRssWhenSelected() = runTest {
+        val all = Tab("all", "All")
+        val music = Tab("music", "Music")
+        val oldPodcast = Tab("podcasts", "Podcasts")
+        val other = Tab("new", "New")
+        val song = Shelf.Item(Track("spotify:track:music", "Song"))
+        val oldEpisode = Shelf.Item(Track("spotify:episode:old", "Old podcast"))
+        val rss = Shelf.Item(Playlist(RssFeed.showId(feed), "RSS show", false))
+        val requestedTabs = mutableListOf<String?>()
+        val base = Feed(listOf(all, music, oldPodcast, other)) { tab ->
+            requestedTabs += tab?.id
+            listOf<Shelf>(song, oldEpisode).toFeedData()
+        }
+        var rssCalls = 0
+        val wrapped = PodcastFeeds.merge(base, enabled = true, home = true) {
+            rssCalls++
+            listOf(rss)
+        }
+        assertEquals(listOf("all", "music", PodcastFeeds.HOME_TAB, "new"), wrapped.tabs.map { it.id })
+        val homeTab = wrapped.tabs.single { it.id == PodcastFeeds.HOME_TAB }
+        assertEquals("Podcast", homeTab.title)
+        assertEquals(listOf(rss), wrapped.getPagedData(homeTab).pagedData.loadAll())
+        assertTrue(requestedTabs.isEmpty())
+        assertEquals(1, rssCalls)
+        assertEquals(listOf(song), wrapped.getPagedData(music).pagedData.loadAll())
+        assertEquals(listOf("music"), requestedTabs)
+        assertEquals(1, rssCalls)
+        val disabled = PodcastFeeds.merge(base, enabled = false, home = true) { error("RSS disabled") }
+        assertEquals(listOf("all", "music", "new"), disabled.tabs.map { it.id })
+    }
+
+    @Test
+    fun homeWithoutProviderTabsKeepsAnAllPageAndAddsPodcast() = runTest {
+        val song = Shelf.Item(Track("spotify:track:music", "Song"))
+        val rss = Shelf.Item(Playlist(RssFeed.showId(feed), "RSS show", false))
+        val base = Feed(emptyList()) { listOf<Shelf>(song).toFeedData() }
+        val wrapped = PodcastFeeds.merge(base, enabled = true, home = true) { listOf(rss) }
+        assertEquals(2, wrapped.tabs.size)
+        assertEquals(PodcastFeeds.HOME_TAB, wrapped.tabs.last().id)
+        assertEquals(listOf(song, rss), wrapped.getPagedData(wrapped.tabs.first()).pagedData.loadAll())
+        assertEquals(listOf(rss), wrapped.getPagedData(wrapped.tabs.last()).pagedData.loadAll())
+    }
 }
