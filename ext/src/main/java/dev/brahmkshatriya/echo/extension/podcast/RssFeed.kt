@@ -228,12 +228,12 @@ object RssFeed {
 
     // ── Feed download + parse (cached 2 minutes) ────────────────────────────────
 
-    fun load(feedUrl: String): Pair<Show, List<Episode>> {
+    fun load(feedUrl: String, timeoutMs: Int = 10000): Pair<Show, List<Episode>> {
         val now = System.currentTimeMillis()
         synchronized(cache) {
             cache[feedUrl]?.let { if (now - it.at < 120_000L) return it.show to it.episodes }
         }
-        val xml = httpGet(feedUrl, "application/rss+xml, application/atom+xml, application/xml, text/xml, */*", 10000)
+        val xml = httpGet(feedUrl, "application/rss+xml, application/atom+xml, application/xml, text/xml, */*", timeoutMs)
         val parsed = parse(xml, feedUrl)
         synchronized(cache) {
             if (cache.size >= 12) cache.remove(cache.keys.first())

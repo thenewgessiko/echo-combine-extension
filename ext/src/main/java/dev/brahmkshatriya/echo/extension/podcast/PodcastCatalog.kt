@@ -20,6 +20,7 @@ import dev.brahmkshatriya.echo.common.models.Shelf
 import dev.brahmkshatriya.echo.common.models.Streamable
 import dev.brahmkshatriya.echo.common.models.Streamable.Media.Companion.toMedia
 import dev.brahmkshatriya.echo.common.models.Track
+import dev.brahmkshatriya.echo.common.models.Track.Companion.toDurationString
 import dev.brahmkshatriya.echo.common.settings.Setting
 import dev.brahmkshatriya.echo.common.settings.Settings
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import java.util.Locale
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -270,6 +277,54 @@ internal class PodcastCatalog : ExtensionClient, SearchFeedClient, HomeFeedClien
         if (popular.isNotEmpty())
             shelves.add(showShelf("combine_podcast_popular", label("Podcast popolari", "Popular podcasts"), popular))
         shelves
+    }
+
+    /**
+     * Dedicated Podcast Home only: vertical, playable episode rows let Neptune's native
+     * Home spotlight select the first episode with artwork. Keep show discovery below.
+     * The mixed/Home All page still uses homeShelves() and never downloads these feeds.
+     */
+    suspend fun episodeHomeShelves(): List<Shelf> = withContext(Dispatchers.IO) {
+        val followed = synchronized(storageLock) { followedShows() }
+        val popular = if (followed.size >= 8) emptyList()
+            else safely { RssFeed.topShows(countryCode()) }.orEmpty()
+        buildEpisodeHome(followed, popular) { url ->
+            runInterruptible(Dispatchers.IO) { RssFeed.load(url, timeoutMs = 4000) }
+        }
+    }
+
+    internal suspend fun buildEpisodeHome(
+        followed: List<Show>,
+        popular: List<Show>,
+        load: suspend (String) -> Pair<Show, List<Episode>>
+    ): List<Shelf> = coroutineScope {
+        val semaphore = Semaphore(4)
+        val selected = (followed + popular).distinctBy { it.feedUrl }.take(8)
+        val tracks = selected.map { directory ->
+            async {
+                semaphore.withPermit {
+                    val (loaded, episodes) = safely { load(directory.feedUrl) }
+                        ?: return@withPermit null
+                    // Preserve the publisher's episode order; expose just its first playable entry.
+                    val episode = episodes.firstOrNull() ?: return@withPermit null
+                    val show = loaded.copy(artwork = loaded.artwork.takeIf(RssFeed::safeHttps)
+                        ?: directory.artwork)
+                    val art = episode.artwork.takeIf(RssFeed::safeHttps) ?: show.artwork
+                    episodeTrack(show, episode.copy(artwork = art)).let { track ->
+                        track.copy(subtitle = track.duration?.toDurationString())
+                    }
+                }
+            }
+        }.awaitAll().filterNotNull().distinctBy { it.id }
+
+        buildList<Shelf> {
+            // One Shelf.Item per episode, not a horizontal carousel or a numbered grid.
+            addAll(tracks.map { Shelf.Item(it) })
+            if (followed.isNotEmpty())
+                add(showShelf("combine_podcast_followed", label("I tuoi podcast", "Your podcasts"), followed))
+            if (popular.isNotEmpty())
+                add(showShelf("combine_podcast_popular", label("Podcast popolari", "Popular podcasts"), popular))
+        }
     }
 
     fun libraryShelves(): List<Shelf> {

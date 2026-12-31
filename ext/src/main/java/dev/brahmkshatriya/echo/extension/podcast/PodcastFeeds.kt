@@ -89,6 +89,7 @@ internal object PodcastFeeds {
         search: Boolean = false,
         append: Boolean = true,
         home: Boolean = false,
+        homeExtra: (suspend () -> List<Shelf>)? = null,
         extra: suspend () -> List<Shelf>
     ): Feed<Shelf> {
         val music = filter(base)
@@ -110,15 +111,19 @@ internal object PodcastFeeds {
             }
             else -> visibleTabs
         }
-        suspend fun extras(): List<Shelf> = try {
-            extra()
+        suspend fun extras(loader: suspend () -> List<Shelf> = extra): List<Shelf> = try {
+            loader()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             emptyList()
         }
         return Feed(tabs) { tab ->
-            if ((search && tab?.id == SEARCH_TAB) || (home && tab?.id == HOME_TAB)) {
+            if (home && tab?.id == HOME_TAB) {
+                return@Feed PagedData.Single<Shelf> { extras(homeExtra ?: extra) }
+                    .toFeedData(buttons = Feed.Buttons.EMPTY)
+            }
+            if (search && tab?.id == SEARCH_TAB) {
                 return@Feed PagedData.Single<Shelf> { extras() }.toFeedData()
             }
             val effective = if (tab?.id == ALL_TAB) null else tab
