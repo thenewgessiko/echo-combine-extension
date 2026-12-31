@@ -31,6 +31,19 @@ Combine supports up to **10 stream providers + 1 metadata provider**, for a tota
 - Optional **Diagnostic Mode (DEV)** with timing information and copyable reports.
 - Multilingual localization with 13 supported languages and automatic language detection.
 
+## Public RSS podcasts (DEV)
+
+Combine includes a self-contained podcast catalog adapted from [Nalivy Podcast by @kekkox88](https://github.com/kekkox88/echo-nalivy-podcast) (MIT). Thanks to kekkox88 for the implementation and advice on filtering unsupported Spotify episodes.
+
+- Search for shows in the **Podcast** tab (Apple/iTunes directory), or enter a public HTTPS RSS/Atom feed URL in that tab.
+- Follow shows, save episodes locally, and list popular shows at the bottom of Home.
+- Episodes use the publisher's public audio enclosure. They do not use music provider matching, the priority chain, or Spotify metadata calls.
+- Podcast items and dedicated episode/show filters from the metadata provider are excluded from Home, Search and Library feeds. Existing music settings and playlists are preserved.
+- The **RSS podcasts** setting is enabled by default and controls the added catalog shelves/tab. Disabling it does not re-enable unsupported Spotify episodes.
+- Spotify-only or otherwise restricted episodes without a supported public HTTPS feed cannot be played. RSS follow/favorites are local to Combine and are not synced to Spotify.
+
+See [third-party notices](THIRD_PARTY_NOTICES.md).
+
 ## How it works
 
 ```text
