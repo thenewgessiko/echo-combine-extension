@@ -31,7 +31,7 @@ Combine supports up to **10 stream providers + 1 metadata provider**, for a tota
 - Optional **Diagnostic Mode (DEV)** with timing information and copyable reports.
 - Multilingual localization with 13 supported languages and automatic language detection.
 
-## Public RSS podcasts (DEV)
+## Public RSS podcasts (v1.0.10)
 
 Combine includes a self-contained podcast catalog adapted from [Nalivy Podcast by @kekkox88](https://github.com/kekkox88/echo-nalivy-podcast) (MIT). Thanks to kekkox88 for the implementation and advice on filtering unsupported Spotify episodes.
 
@@ -262,7 +262,7 @@ Local debug builds use Android's debug signing configuration. Signing keys can d
 | [`test.yml`](.github/workflows/test.yml) — **tests** | Manual run | Additional checks and extension JAR build. |
 | [`autoassign.yml`](.github/workflows/autoassign.yml) | New/reopened issues and pull requests | Assign unassigned items according to repository configuration. |
 
-**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.9`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
+**Release publication is manual:** download the stable workflow artifact, extract its `.eapk`, then create a GitHub Release (for example `v1.0.10`) targeting `main` and attach the `.eapk` asset. The workflow does not automatically publish GitHub Releases.
 
 ## Credits
 
