@@ -425,7 +425,7 @@ open class CombineExtension : ExtensionClient, MusicExtensionsProvider,
     }
 
     override suspend fun loadHomeFeed(): Feed<Shelf> =
-        PodcastFeeds.merge(getMetadataExtension().client<HomeFeedClient>().loadHomeFeed(), podcastsEnabled()) {
+        PodcastFeeds.merge(getMetadataExtension().client<HomeFeedClient>().loadHomeFeed(), podcastsEnabled(), home = true) {
             podcasts.homeShelves()
         }
 
